@@ -1116,7 +1116,8 @@ export class AgentHub {
   async codexExtensions(message) {
     await this.#cliPaths.all();
     const snapshot = await this.#cliEnv.resolve();
-    const exe = this.#locateForBackend('codex', null, snapshot)?.executablePath;
+    await this.#backends();
+    const exe = this.#locateForBackend('codex', this.#vendor, snapshot)?.executablePath;
     return extensions(message, { exe, env: snapshot.env });
   }
 

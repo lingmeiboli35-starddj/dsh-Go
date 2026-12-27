@@ -61,12 +61,13 @@ class CodexExtensionsPage extends ConsumerWidget {
         body: Center(child: Text(context.l10n.pluginsOperationHostChanged)),
       );
     }
+    final project = cwd ?? ref.watch(agentNewChatCwdProvider);
     return _Center(
-      key: ObjectKey(host.client),
+      key: ValueKey((host.client, project)),
       client: host.client,
       label: host.label,
       tab: tab,
-      cwd: cwd ?? ref.watch(agentNewChatCwdProvider),
+      cwd: project,
     );
   }
 }
@@ -105,7 +106,7 @@ class _CenterState extends ConsumerState<_Center> {
   bool get current => mounted && identical(widget.client, ref.read(agentBackendsConnectionProvider)?.client);
   Future<RowData> call(String action, [RowData args = const {}]) {
     if (!current) throw StateError('Host changed');
-    return channel.codexExtensions(action, {'cwd': ?cwd, ...args});
+    return channel.codexExtensions(action, {'cwd': ?cwd, 'target': ?data['target'], ...args});
   }
 
   String reason(Object e) => agentOpUnsupported(e) ? context.l10n.agentSettingsUpdateHint : e.toString();
