@@ -3,7 +3,9 @@ import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { AgentError } from './errors.js';
 
-const actions = new Set(['list','details','install','uninstall','toggle','skill','addSource','removeSource','refreshSource']);
+import { importPackage, skillFile } from './codex-import.js';
+
+const actions = new Set(['importSkill','compose','readSkill','deleteSkill','list','details','install','uninstall','toggle','skill','addSource','removeSource','refreshSource']);
 const bad = () => new AgentError('bad-request', 'Invalid Codex extension operation');
 const locks = new Map();
 
@@ -63,6 +65,7 @@ async function run(input,context) {
   if (!actions.has(action) || (cwd != null && (typeof cwd!=='string'||!isAbsolute(cwd)))) throw bad();
   const cwds=cwd?[cwd]:[];
   return withServer(context,async (rpc,info)=>{
+    if(action==='importSkill'||action==='compose') return importPackage(input,context.env,rpc);
     if (action==='addSource') {
       if (typeof source!=='string'||!(/^[\w.-]+\/[\w.-]+$/.test(source)||isAbsolute(source)||/^https:\/\/[\w.-]+\/[\w./-]+$/.test(source))) throw bad();
       return rpc('marketplace/add',{source});
@@ -70,12 +73,13 @@ async function run(input,context) {
     const catalog = await rpc('plugin/list',{cwds,forceRefetch:input.refresh===true});
     const markets=catalog.marketplaces;
     const plugins=markets.flatMap(m=>m.plugins.map(p=>({...p,market:m.name})));
-    if (action==='list'||action==='skill') {
+    if (['list','skill','readSkill','deleteSkill'].includes(action)) {
       const {data}=await rpc('skills/list',{cwds,forceReload:true});
       const skills=data.flatMap(d=>d.skills);
       if (action==='list') return {version:info.userAgent.split(' ')[0],plugins,skills,
         sources:markets.map(m=>m.name),errors:catalog.marketplaceLoadErrors.map(e=>e.message)};
       const skill=skills.find(s=>s.path===input.path);
+      if(skill && action!=='skill') return skillFile(input,skill,context.env);
       if (!skill||skill.scope==='system'||typeof enabled!=='boolean') throw bad();
       return rpc('skills/config/write',{path:skill.path,enabled});
     }

@@ -52,3 +52,24 @@ test('real isolated Codex discovers, installs, disables, enables and removes a l
   await call('removeSource',{name:'test-store'});
   assert.equal((await call('list')).plugins.length,0);
 });
+
+test('imports reject traversal, credentials and collisions; project stays isolated',async t=>{
+  const {root,call}=await fixture(t);
+  const files={'SKILL.md':'---\nname: local\ndescription: Example\n---\nDo it'};
+  await assert.rejects(call('importSkill',{files:{...files,'../escape':'x'}}),{code:'bad-request'});
+  await assert.rejects(call('importSkill',{files:{...files,'.env':'token=x'}}),{code:'bad-request'});
+  const result=await call('importSkill',{files,cwd:root,scope:'project'});
+  assert.equal(result.path,join(root,'.agents/skills/local/SKILL.md'));
+  await assert.rejects(call('importSkill',{files,cwd:root,scope:'project'}),{code:'codex-conflict'});
+});
+
+test('a composed plugin is discovered by Codex and never overwrites the original',{skip:!process.env.TEST_CODEX},async t=>{
+  const {call}=await fixture(t);
+  const input={name:'my-tool',description:'Tools',files:{'skills/test/SKILL.md':'---\nname: test\ndescription: Say hi\n---\nHello'}};
+  await call('compose',input);
+  const p=(await call('list')).plugins.find(p=>p.name==='my-tool');
+  assert.ok(p);
+  await call('install',{plugin:p.id});
+  assert.ok((await call('list')).skills.some(s=>s.name==='my-tool:test'));
+  await assert.rejects(call('compose',input),{code:'codex-conflict'});
+});

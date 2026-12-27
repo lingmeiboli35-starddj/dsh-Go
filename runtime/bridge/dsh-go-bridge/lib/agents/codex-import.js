@@ -1,0 +1,93 @@
+import { mkdir, lstat, mkdtemp, rename, rm, writeFile, readFile, realpath } from 'node:fs/promises';
+import { join, dirname, isAbsolute, relative } from 'node:path';
+import { AgentError } from './errors.js';
+
+const invalid = () => new AgentError('bad-request','Invalid package path, content or manifest');
+const conflict = () => new AgentError('codex-conflict','Choose a new name to preserve the original');
+const valid = name => typeof name==='string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(name);
+const stat = path => lstat(path).catch(e=>{if(e.code!=='ENOENT') throw e;});
+const secret = /-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:password|authorization|api[_-]?key|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?(?!\$)[a-z0-9_./+-]{6,}/i;
+
+async function directory(root,parts) {
+  let p=await realpath(root);
+  for(const part of parts) {
+    p=join(p,part);
+    if(!await stat(p)) await mkdir(p);
+    if(!(await lstat(p)).isDirectory()) throw invalid();
+  }
+  return p;
+}
+
+function checkedFiles(files) {
+  if(!files||Array.isArray(files)||typeof files!=='object') throw invalid();
+  const entries=Object.entries(files);
+  let length=0;
+  if (!entries.length||entries.length>256) throw invalid();
+  for(const [path,text] of entries) {
+    if(path.split('/').some(p=>!p||p==='..'||p==='.'||/^(?:\.env|\.git|\.ssh|credentials|auth\.json)/i.test(p)||
+        /[\\:\x00-\x1f]|[ .]$|\.(pem|key|p12)$/i.test(p))||
+        typeof text!=='string'||text.includes('\0')||secret.test(text)) throw invalid();
+    length+=Buffer.byteLength(text);
+    if(length>2*1024*1024) throw invalid();
+  }
+  return entries;
+}
+
+export async function importPackage(input,env,rpc) {
+  const {files,scope,cwd}=input;
+  const home=env.HOME||env.USERPROFILE;
+  const skill=input.action==='importSkill';
+  const project=scope==='project';
+  if(!home||(project&&(!cwd||!isAbsolute(cwd)))) throw invalid();
+  const name=skill ? /^name:\s*["']?([\w-]+)["']?\s*$/m.exec(files?.['SKILL.md']??'')?.[1] : input.name;
+  if(!valid(name)) throw invalid();
+  const payload={...files};
+  if(!skill) {
+    const path='.codex-plugin/plugin.json';
+    const manifest=JSON.parse(payload[path]||payload['plugin.json']||'{}');
+    if(!Object.keys(payload).some(f=>f.endsWith('/SKILL.md')||f==='.mcp.json')&&!payload[path]&&!payload['plugin.json']) throw invalid();
+    payload[path]=JSON.stringify({...manifest,name,version:manifest.version||'1.0.0',description:input.description||manifest.description||name});
+    if(payload['plugin.json'])payload['plugin.json']=payload[path];
+  }
+  const entries=checkedFiles(payload);
+  const parent=skill ? await directory(project?cwd:home,['.agents','skills']) :
+    await directory(home,['.dsh-go','codex-local',name]);
+  const target=join(parent,skill?name:'plugins');
+  if(await stat(target)) throw conflict();
+  const stage=await mkdtemp(join(parent,'.import-'));
+  try {
+    for(const [path,text] of entries) {
+      const file=join(stage,path);
+      await mkdir(dirname(file),{recursive:true});
+      await writeFile(file,text,{flag:'wx',mode:0o600});
+    }
+    await rename(stage,target);
+    if(skill)return {path:join(target,'SKILL.md')};
+    const index=await directory(parent,['.agents','plugins']);
+    const market='local-'+name;
+    await writeFile(join(index,'marketplace.json'),JSON.stringify({name:market,plugins:[
+      {name,source:{source:'local',path:'./plugins'},policy:{installation:'AVAILABLE',authentication:'ON_INSTALL'}}
+    ]}),{flag:'wx'});
+    await rpc('marketplace/add',{source:parent});
+    return {plugin:name+'@'+market};
+  } finally { await rm(stage,{recursive:true,force:true}); }
+}
+
+export async function skillFile(input,skill,env) {
+  const path=skill.path;
+  const home=env.HOME||env.USERPROFILE;
+  if(!path||typeof path!=='string'||!path.endsWith('SKILL.md')||!(await lstat(path)).isFile()) throw invalid();
+  const text=await readFile(path,'utf8');
+  if(secret.test(text))throw invalid();
+  if(input.action==='readSkill') return {text};
+  const base=join(input.cwd||home,'.agents','skills');
+  const key=relative(base,path).split(/[\\/]/);
+  if(skill.pluginId||skill.scope==='system'||key.length!==2||!valid(key[0])||key[1]!=='SKILL.md'||await realpath(path)!==path)throw invalid();
+  if(input.action==='deleteSkill') {
+    if(!input.confirmed) throw invalid();
+    const archive=await mkdtemp(join(dirname(base),'.removed-'));
+    await rename(dirname(path),join(archive,key[0]));
+    return {};
+  }
+  throw invalid();
+}
