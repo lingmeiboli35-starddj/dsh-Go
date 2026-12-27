@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/agent_settings_state.dart';
+import '../remote/agent_inventory_pages.dart';
 import '../theme/app_icons.dart';
 import 'codex_editor.dart';
 
@@ -31,6 +32,23 @@ List<RowData> codexRows(RowData data, int tab, String query) {
       )
       .toList();
 }
+
+List<RowData> codexUpdateCandidates(RowData data) => codexRows(data, 1, '')
+    .where(
+      (row) =>
+          row['enabled'] == true &&
+          row['version'] != null &&
+          row['localVersion'] != null &&
+          row['version'] != row['localVersion'] &&
+          row['availability'] == 'AVAILABLE' &&
+          row['installPolicy'] != 'NOT_AVAILABLE',
+    )
+    .toList();
+
+List<String> codexComponents(Map plugin) => [
+  for (final k in ['skills', 'mcpServers', 'apps', 'hooks', 'scheduledTasks'])
+    for (final value in plugin[k] as List? ?? []) '$k · ${value is Map ? value['name'] ?? value['id'] ?? k : value}',
+];
 
 Future<void> showCodexExtensions(BuildContext context, {int tab = 0, String? cwd}) => Navigator.of(context).push<void>(
   MaterialPageRoute(
@@ -87,7 +105,7 @@ class _CenterState extends ConsumerState<_Center> {
   late String? cwd = widget.cwd;
   RowData data = {};
   bool busy = false;
-  String? error;
+  String? error, progress;
   String query = '';
   String? market;
   bool get zh => context.l10n.localeName.startsWith('zh');
@@ -118,7 +136,10 @@ class _CenterState extends ConsumerState<_Center> {
     });
     try {
       final value = await call('list', {'refresh': refresh});
-      if (current) setState(() => data = value);
+      if (current) {
+        setState(() => data = value);
+        ref.invalidate(agentInventoryProvider('codex'));
+      }
     } catch (e) {
       if (current) setState(() => error = reason(e));
     } finally {
@@ -183,8 +204,9 @@ class _CenterState extends ConsumerState<_Center> {
                   onPressed: () {
                     if (!current ||
                         ref.read(agentNewChatCwdProvider) != cwd ||
-                        ref.read(agentChatProvider).session?.key != chat.session?.key)
+                        ref.read(agentChatProvider).session?.key != chat.session?.key) {
                       return;
+                    }
                     unawaited(ref.read(agentChatProvider.notifier).newChat());
                     Navigator.pop(context);
                   },
@@ -201,7 +223,7 @@ class _CenterState extends ConsumerState<_Center> {
   }
 
   Future<String> read(String path) async => (await call('readSkill', {'path': path}))['text'] as String;
-  Future<void> skillImport(RowData files) async {
+  Future<void> skillImport(RowData files, {String origin = ''}) async {
     final l = context.l10n;
     var scope = 'user';
     if (cwd != null) {
@@ -222,13 +244,126 @@ class _CenterState extends ConsumerState<_Center> {
       'importSkill',
       {'files': files, 'scope': scope},
       l.commonInstall,
-      '$scope · .agents/skills\n${files.keys.join('\n')}\n${files['SKILL.md']}',
+      '$origin\n$scope · .agents/skills\n${files.keys.join('\n')}\n${files['SKILL.md']}',
     );
+  }
+
+  Future<void> github(bool official) async {
+    final repo = official
+        ? 'openai/skills'
+        : (await codexText(
+            context,
+            'GitHub · owner/repository',
+          ))?.trim().replaceFirst(RegExp(r'^https://github\.com/'), '').replaceFirst(RegExp(r'/$'), '');
+    if (repo == null || repo.isEmpty || !current) return;
+    RowData? files;
+    String origin = '';
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final catalog = await call('githubSkills', {'repo': repo});
+      if (!mounted || !current) return;
+      final paths = (catalog['paths'] as List).cast<String>();
+      if (paths.isEmpty) throw FormatException(zh ? '未找到可导入的 SKILL.md' : 'No supported SKILL.md found');
+      final folder = await showDialog<String>(
+        context: context,
+        builder: (ctx) => SimpleDialog(
+          title: Text(repo),
+          children: [
+            for (final path in paths)
+              SimpleDialogOption(
+                onPressed: () => Navigator.pop(ctx, path),
+                child: Text(official ? path.split('/').last : path),
+              ),
+          ],
+        ),
+      );
+      if (folder == null || !current) return;
+      final result = await call('githubSkills', {'repo': repo, 'folder': folder, 'revision': catalog['revision']});
+      files = RowData.from(result['files'] as Map);
+      origin = "$repo/$folder · ${result['revision']}";
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+    if (current) await skillImport(files, origin: origin);
+  }
+
+  Future<void> updates(List<RowData> items) async {
+    final l = context.l10n;
+    final warning = zh ? '将从来源重新安装。请核对组件，授权可能变化。' : 'Reinstall from source. Review components and access changes.';
+    final targets = [
+      for (final p in items)
+        "${p['id']} · ${p['localVersion'] ?? '?'} → ${p['version'] ?? (zh ? '来源当前版本' : 'current source')}",
+    ];
+    if (busy || !await confirm(l.commonUpdate, "${widget.label}\n$warning\n${targets.join('\n')}") || !current) return;
+    final report = <String>[];
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      for (final (index, p) in items.indexed) {
+        if (!current) return;
+        setState(() => progress = "${index + 1}/${items.length} · ${p['name']}");
+        final args = {'plugin': p['id']};
+        try {
+          final detail = (await call('details', args))['plugin'] as Map;
+          final components = codexComponents(detail);
+          final existing = codexRows(
+            data,
+            2,
+            '',
+          ).where((s) => s['pluginId'] == p['id']).map((s) => "skills · ${s['name']}").toSet();
+          final review = components.where((v) => !existing.contains(v)).join('\n');
+          if (!current) return;
+          if (review.isNotEmpty || components.isEmpty) {
+            final msg = zh ? '新增或无法比对的组件，请确认来源可信。' : 'New or unverified components. Confirm you trust this source.';
+            if (!await confirm(targets[index], '$msg\n$review')) {
+              report.add("${p['name']} · ${l.commonCancel}");
+              continue;
+            }
+          }
+          if (!current) return;
+          final result = await call('update', args);
+          final auth = (result['appsNeedingAuth'] as List? ?? []).isNotEmpty;
+          report.add("${p['name']} · ${auth ? (zh ? '请在 Codex 完成授权' : 'Authorize in Codex') : l.commonDone}");
+        } catch (e) {
+          if (!current) return;
+          report.add("${p['name']} · ${reason(e)}");
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          progress = null;
+        });
+      }
+    }
+    if (!mounted || !current) return;
+    await load();
+    if (!mounted || !current) return;
+    if (report.length == 1) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(report.single, maxLines: 3), behavior: SnackBarBehavior.floating));
+    } else {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(l.commonUpdate),
+          content: SingleChildScrollView(child: Text(report.join('\n'))),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonDone))],
+        ),
+      );
+    }
   }
 
   Future<void> add(String kind) async {
     final l = context.l10n;
     try {
+      if (kind == 'official' || kind == 'github') return await github(kind == 'official');
       if (kind == 'project') {
         final value = await codexText(context, l.agentScopeProject, initial: cwd ?? '');
         if (value == null || !current || busy) return;
@@ -238,6 +373,14 @@ class _CenterState extends ConsumerState<_Center> {
           market = null;
         });
         return await load();
+      }
+      if (kind == 'openai') {
+        return await change(
+          'addSource',
+          {'source': 'openai/plugins'},
+          l.commonAdd,
+          'Codex official · https://github.com/openai/plugins',
+        );
       }
       if (kind == 'source') {
         final value = await codexText(context, 'GitHub · HTTPS · ${l.chatFolder}', initial: '');
@@ -251,12 +394,12 @@ class _CenterState extends ConsumerState<_Center> {
             builder: (_) => CodexEditor(skills: codexRows(data, 2, ''), read: read),
           ),
         );
-        if (value != null) {
+        if (value != null && current) {
           await change(
             'compose',
             value,
             l.commonCreate,
-            "${value['name']}\n${(value['files'] as Map).keys.join('\n')}",
+            "${value['name']}\n${(value['files'] as Map).keys.join('\n')}\n${value['files']['.mcp.json'] ?? ''}",
           );
         }
         return;
@@ -291,10 +434,7 @@ class _CenterState extends ConsumerState<_Center> {
       }
       final d = (await call('details', {'plugin': row['id']}))['plugin'] as Map;
       if (!mounted || !current) return;
-      final components = [
-        for (final k in ['skills', 'mcpServers', 'apps', 'hooks'])
-          for (final value in d[k] as List? ?? []) '$k · ${value is Map ? value['name'] ?? value['id'] ?? k : value}',
-      ];
+      final components = codexComponents(d);
       final desc = [
         d['description'],
         row['market'],
@@ -354,6 +494,15 @@ class _CenterState extends ConsumerState<_Center> {
                           value ? l.pluginsOnValue : l.pluginsOffValue,
                         ),
                 ),
+                if (!skill &&
+                    row['enabled'] == true &&
+                    row['availability'] == 'AVAILABLE' &&
+                    row['installPolicy'] != 'NOT_AVAILABLE')
+                  IconButton(
+                    icon: const Icon(Icons.system_update_alt),
+                    tooltip: l.commonUpdate,
+                    onPressed: busy ? null : () => updates([row]),
+                  ),
                 if (skill &&
                     row['pluginId'] == null &&
                     row['path'].toString().replaceAll('\\', '/').contains('/.agents/skills/'))
@@ -399,6 +548,10 @@ class _CenterState extends ConsumerState<_Center> {
   @override
   Widget build(BuildContext context) {
     final l = context.l10n;
+    final candidates = codexUpdateCandidates(data);
+    final active = ref.watch(
+      agentChatProvider.select((v) => v.backendId == 'codex' && v.session != null && v.cwd == cwd),
+    );
     final sources = (data['sources'] as List? ?? []).whereType<String>().toSet();
     return DefaultTabController(
       length: 4,
@@ -418,6 +571,12 @@ class _CenterState extends ConsumerState<_Center> {
             ],
           ),
           actions: [
+            if (candidates.isNotEmpty)
+              IconButton(
+                icon: Badge.count(count: candidates.length, child: const Icon(Icons.system_update_alt)),
+                tooltip: l.commonUpdate,
+                onPressed: busy ? null : () => updates(candidates),
+              ),
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: l.pluginsRefresh,
@@ -429,6 +588,9 @@ class _CenterState extends ConsumerState<_Center> {
               icon: const Icon(Icons.add),
               itemBuilder: (_) => [
                 for (final e in {
+                  if (!sources.contains('openai-curated')) 'openai': 'Codex official · ${l.pluginsMarketTitle}',
+                  'official': 'OpenAI · Skills',
+                  'github': 'GitHub · Skills',
                   'source': 'GitHub · ${l.pluginsSource}',
                   'project': l.agentScopeProject,
                   'folder': l.chatFolder,
@@ -454,12 +616,14 @@ class _CenterState extends ConsumerState<_Center> {
             child: Column(
               children: [
                 if (busy) const LinearProgressIndicator(),
+                if (progress != null) Text(progress!),
                 if (error != null)
                   ListTile(
                     title: Text(error!, maxLines: 3),
                     trailing: TextButton(onPressed: load, child: Text(l.commonRetry)),
                   ),
-                for (final e in data['errors'] as List? ?? []) Text('$e', maxLines: 2),
+                if ((data['errors'] as List? ?? []).isNotEmpty)
+                  Text((data['errors'] as List).join('\n'), maxLines: 2, overflow: TextOverflow.ellipsis),
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: TextField(
@@ -484,6 +648,13 @@ class _CenterState extends ConsumerState<_Center> {
                       for (int i = 0; i < 3; i++) results(i),
                       ListView(
                         children: [
+                          if (!sources.contains('openai-curated'))
+                            ListTile(
+                              leading: const Icon(Icons.add_business_outlined),
+                              title: const Text('Codex official'),
+                              subtitle: const Text('github.com/openai/plugins'),
+                              onTap: busy ? null : () => add('openai'),
+                            ),
                           for (final s in sources)
                             ListTile(
                               title: Text(s),
@@ -515,6 +686,7 @@ class _CenterState extends ConsumerState<_Center> {
                             title: Text(l.commonAdd),
                             onTap: busy ? null : () => add('source'),
                           ),
+                          if (active) const AgentInventoryCard(backendId: 'codex'),
                           if (data['version'] != null) ListTile(title: Text(data['version'])),
                         ],
                       ),

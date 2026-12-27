@@ -6,13 +6,14 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: codex-preview-${{ github.ref }}
+  group: codex-preview-${{ github.sha }}
   cancel-in-progress: true
 jobs:
   preview:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.vfs.watch=false
       DSH_MAVEN_MIRRORS: '0'
       DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
     steps:
@@ -39,13 +40,28 @@ jobs:
           TEST_CODEX=1 PATH="$RUNNER_TEMP/codex/node_modules/.bin:$PATH" node --test runtime/tests/codex-extensions.test.mjs
           (cd packages/dsh_client && export PUB_HOSTED_URL=https://pub.flutter-io.cn && dart pub get --enforce-lockfile && dart test test/agent_backend_ops_test.dart)
           (cd app && flutter pub get --enforce-lockfile && flutter test test/plugins/codex_extensions_test.dart test/plugins/plugins_screen_test.dart)
-      - name: Build the arm64 engine and debug APK
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: runtime/.cache
+          key: codex-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+      - name: Build and verify the arm64 engine
         run: |
           bash runtime/build-runtime.sh arm64-v8a
           python3 -I tooling/check_runtime_bundle.py arm64
-          tooling/build-apk.sh --debug -f arm64
+      - name: Build a side-by-side arm64 debug APK
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then sdkmanager "ndk;28.2.13676358"; fi
+          python3 -I runtime/tawcroot/build.py
+          python3 -I runtime/root-pty/build.py
+          cd app
+          DSH_SIDE_BUILD=1 flutter build apk --no-pub --debug --flavor arm64 --target-platform android-arm64
+          cd build/app/outputs/flutter-apk
+          sha256sum app-arm64-debug.apk > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: dsh-go-codex-arm64-debug
-          path: app/build/app/outputs/flutter-apk/app-arm64-debug.apk
+          path: |
+            app/build/app/outputs/flutter-apk/app-arm64-debug.apk
+            app/build/app/outputs/flutter-apk/SHA256SUMS
           if-no-files-found: error

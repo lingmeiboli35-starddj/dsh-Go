@@ -6,9 +6,12 @@ import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { AgentError } from './errors.js';
 
+import { githubSkills } from './codex-github.js';
 import { importPackage, skillFile } from './codex-import.js';
 
 const actions = new Set([
+  'githubSkills',
+  'update',
   'importSkill',
   'compose',
   'readSkill',
@@ -104,18 +107,21 @@ async function withServer({ exe, env }, fn) {
 async function run(input, context) {
   const { action, cwd, enabled, name, source } = input;
   if (!actions.has(action) || (cwd != null && (typeof cwd !== 'string' || !isAbsolute(cwd)))) throw bad();
+  if (action === 'addSource') {
+    if (
+      typeof source !== 'string' ||
+      !(/^[\w.-]+\/[\w.-]+$/.test(source) || isAbsolute(source) || /^https:\/\/[\w.-]+\/[\w./-]+$/.test(source))
+    )
+      throw bad();
+  }
   const target = await projectId(cwd, context);
   if (cwd && action !== 'list' && target !== input.target)
     throw new AgentError('codex-target-changed', 'Refresh the active project');
+  if (action === 'githubSkills') return githubSkills(input);
   const cwds = cwd ? [cwd] : [];
   return withServer(context, async (rpc, info) => {
     if (action === 'importSkill' || action === 'compose') return importPackage(input, context.env, rpc);
     if (action === 'addSource') {
-      if (
-        typeof source !== 'string' ||
-        !(/^[\w.-]+\/[\w.-]+$/.test(source) || isAbsolute(source) || /^https:\/\/[\w.-]+\/[\w./-]+$/.test(source))
-      )
-        throw bad();
       return rpc('marketplace/add', { source });
     }
     const catalog = await rpc('plugin/list', { cwds, forceRefetch: input.refresh === true });
@@ -153,7 +159,7 @@ async function run(input, context) {
       ...(m.path ? { marketplacePath: m.path } : { remoteMarketplaceName: m.name }),
     };
     if (action === 'details') return rpc('plugin/read', selector);
-    if (action === 'install') {
+    if (action === 'install' || (action === 'update' && p.installed && p.enabled)) {
       if (p.installPolicy === 'NOT_AVAILABLE' || p.availability !== 'AVAILABLE') throw bad();
       return rpc('plugin/install', selector);
     }

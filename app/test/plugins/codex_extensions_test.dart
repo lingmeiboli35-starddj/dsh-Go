@@ -1,3 +1,4 @@
+import 'package:dsh_app/ui/chat/agent/codex_choices.dart';
 import 'package:dsh_app/ui/plugins/codex_extensions_page.dart';
 import 'package:dsh_app/ui/plugins/codex_editor.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -21,5 +22,63 @@ void main() {
     expect(codexFiles({'root/SKILL.md': 'text'}), {'SKILL.md': 'text'});
     expect(() => codexFiles({'../SKILL.md': 'bad'}), throwsFormatException);
     expect(() => codexFiles({'a/SKILL.md': 'a', 'b/SKILL.md': 'b'}), throwsFormatException);
+  });
+
+  test('batch updates exclude disabled, unknown and unavailable plugins', () {
+    const current = {
+      'installed': true,
+      'enabled': true,
+      'availability': 'AVAILABLE',
+      'version': '2',
+      'localVersion': '1',
+    };
+    final rows = codexUpdateCandidates({
+      'plugins': [
+        current,
+        {...current, 'enabled': false},
+        {...current, 'localVersion': '2'},
+        {...current, 'availability': 'BLOCKED'},
+        {...current, 'version': null},
+        {...current, 'installed': false},
+        {...current, 'installPolicy': 'NOT_AVAILABLE'},
+      ],
+    });
+    expect(rows, [current]);
+  });
+  test('chat hides ambiguous and disabled names', () {
+    expect(
+      enabledCodexSkills([
+        {'name': 'greet', 'enabled': true},
+        {'name': 'greet', 'enabled': true},
+        {'name': 'ignore', 'enabled': false},
+        {'name': 'demo:go', 'enabled': true},
+      ]),
+      {'demo:go'},
+    );
+  });
+  test('MCP form accepts HTTPS but rejects embedded credentials and query strings', () {
+    expect(codexMcpConfig('demo', 'https://example.org/mcp'), contains('mcpServers'));
+    for (final bad in [
+      'http://example.org',
+      'https://user:p@example.org',
+      'https://example.org/?key=x',
+      'https://example.org/#secret',
+    ]) {
+      expect(() => codexMcpConfig('demo', bad), throwsFormatException);
+    }
+  });
+  test('plugin review includes hooks and apps with skill names', () {
+    expect(
+      codexComponents({
+        'skills': [
+          {'name': 'a'},
+        ],
+        'hooks': ['start'],
+        'apps': [
+          {'id': 'docs'},
+        ],
+      }),
+      ['skills · a', 'apps · docs', 'hooks · start'],
+    );
   });
 }

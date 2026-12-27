@@ -27,7 +27,14 @@ function checkedFiles(files) {
   const entries = Object.entries(files);
   let length = 0;
   if (!entries.length || entries.length > 256) throw invalid();
-  for (const [path, text] of entries) {
+  for (const entry of entries) {
+    const [path, text] = entry;
+    const graphic = /\.(png|jpg|jpeg|webp|gif|ico)$/i.test(path) && typeof text?.base64 === 'string';
+    if (graphic) {
+      const bytes = Buffer.from(text.base64, 'base64');
+      if (bytes.toString('base64') !== text.base64) throw invalid();
+      entry[1] = bytes;
+    }
     if (
       path
         .split('/')
@@ -39,12 +46,10 @@ function checkedFiles(files) {
             /^(?:\.env|\.git|\.ssh|credentials|auth\.json)/i.test(p) ||
             /[\\:\x00-\x1f]|[ .]$|\.(pem|key|p12)$/i.test(p),
         ) ||
-      typeof text !== 'string' ||
-      text.includes('\0') ||
-      secret.test(text)
+      (!graphic && (typeof text !== 'string' || text.includes('\0') || secret.test(text)))
     )
       throw invalid();
-    length += Buffer.byteLength(text);
+    length += Buffer.byteLength(entry[1]);
     if (length > 2 * 1024 * 1024) throw invalid();
   }
   return entries;

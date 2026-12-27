@@ -9,7 +9,7 @@ import '../../l10n/l10n.dart';
 
 const _limit = 2 * 1024 * 1024;
 
-Map<String, String> codexFiles(Map<String, String> files) {
+Map<String, dynamic> codexFiles(Map<String, dynamic> files) {
   if (files.isEmpty || files.length > 256) throw const FormatException();
   for (final key in files.keys) {
     if (key.contains('\\') || key.contains(':') || key.split('/').any((s) => s.isEmpty || s == '.' || s == '..')) {
@@ -27,13 +27,15 @@ Map<String, String> codexFiles(Map<String, String> files) {
   return data;
 }
 
-Future<Map<String, String>?> pickCodexFiles(bool zip) async {
-  final result = <String, String>{};
+Future<Map<String, dynamic>?> pickCodexFiles(bool zip) async {
+  final result = <String, dynamic>{};
   var size = 0;
   void put(String name, List<int> bytes) {
     size += bytes.length;
     if (size > _limit || result.length >= 256 || result.containsKey(name)) throw const FormatException();
-    result[name] = utf8.decode(bytes);
+    result[name] = RegExp(r'\.(png|jpeg|jpg|webp|gif|ico)$', caseSensitive: false).hasMatch(name)
+        ? {'base64': base64Encode(bytes)}
+        : utf8.decode(bytes);
   }
 
   if (zip) {
@@ -85,6 +87,24 @@ Future<String?> codexText(BuildContext context, String title, {String initial = 
   );
 }
 
+String codexMcpConfig(String name, String address) {
+  final uri = Uri.tryParse(address);
+  if (!RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(name) ||
+      uri == null ||
+      uri.scheme != 'https' ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment) {
+    throw const FormatException('MCP · name / HTTPS URL');
+  }
+  return jsonEncode({
+    'mcpServers': {
+      name: {'url': uri.toString()},
+    },
+  });
+}
+
 class CodexEditor extends StatefulWidget {
   const CodexEditor({super.key, required this.skills, required this.read});
   final List<Map<String, dynamic>> skills;
@@ -95,6 +115,35 @@ class CodexEditor extends StatefulWidget {
 
 class _Editor extends State<CodexEditor> {
   final selected = <String>{};
+  final edited = <String, String>{};
+  String mcpName = '', mcpUrl = '';
+  Future<void> edit(String path) async {
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final original = edited[path] ?? await widget.read(path);
+      if (!mounted) return;
+      final value = await codexText(
+        context,
+        'SKILL.md · ${context.l10n.commonCopy}',
+        initial: original,
+        multiline: true,
+      );
+      if (value != null && mounted) {
+        setState(() {
+          edited[path] = value;
+          selected.add(path);
+        });
+      }
+    } catch (e) {
+      if (mounted) setState(() => error = e.toString());
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   String name = '', description = '';
   bool busy = false;
   String? error;
@@ -105,7 +154,11 @@ class _Editor extends State<CodexEditor> {
       for (final item in widget.skills.where((e) => selected.contains(e['path']))) {
         final key = 'skills/${item['name'].toString().split(':').last}/SKILL.md';
         if (files.containsKey(key)) throw FormatException(key);
-        files[key] = await widget.read(item['path']);
+        files[key] = edited[item['path']] ?? await widget.read(item['path']);
+      }
+      if (mcpName.isNotEmpty || mcpUrl.isNotEmpty) {
+        files['.mcp.json'] = codexMcpConfig(mcpName, mcpUrl);
+        files['.codex-plugin/plugin.json'] = jsonEncode({'mcpServers': './.mcp.json'});
       }
       if (mounted) Navigator.pop(context, {'name': name, 'description': description, 'files': files});
     } catch (e) {
@@ -134,10 +187,30 @@ class _Editor extends State<CodexEditor> {
             decoration: InputDecoration(labelText: l.featuresPresetDescription),
             onChanged: (v) => description = v,
           ),
+          ExpansionTile(
+            title: const Text('MCP · HTTPS'),
+            children: [
+              TextField(
+                enabled: !busy,
+                decoration: InputDecoration(labelText: l.agentEndpointName, hintText: 'my-server'),
+                onChanged: (v) => setState(() => mcpName = v.trim()),
+              ),
+              TextField(
+                enabled: !busy,
+                decoration: const InputDecoration(labelText: 'URL', hintText: 'https://example.com/mcp'),
+                onChanged: (v) => setState(() => mcpUrl = v.trim()),
+              ),
+            ],
+          ),
           if (error != null) Text(error!),
           if (busy) const LinearProgressIndicator(),
           for (final s in widget.skills)
             CheckboxListTile(
+              secondary: IconButton(
+                tooltip: l.commonCopy,
+                icon: Icon(edited.containsKey(s['path']) ? Icons.edit : Icons.edit_outlined),
+                onPressed: busy ? null : () => edit(s['path']),
+              ),
               title: Text(s['name']),
               subtitle: Text(s['pluginId'] ?? s['scope'] ?? ''),
               value: selected.contains(s['path']),
@@ -157,7 +230,10 @@ class _Editor extends State<CodexEditor> {
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: FilledButton(
-            onPressed: busy || selected.isEmpty || !RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(name) ? null : save,
+            onPressed:
+                busy || (selected.isEmpty && mcpUrl.isEmpty) || !RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(name)
+                ? null
+                : save,
             child: Text(l.commonCreate),
           ),
         ),

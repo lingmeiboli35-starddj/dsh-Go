@@ -63,6 +63,12 @@ test(
     await call('toggle', { ...target, enabled: false });
     assert.equal((await call('list')).plugins[0].enabled, false);
     await call('toggle', { ...target, enabled: true });
+    await writeFile(
+      join(plugin, '.codex-plugin/plugin.json'),
+      JSON.stringify({ name: 'demo', version: '1.1.0', description: 'Updated' }),
+    );
+    await call('update', target);
+    assert.equal((await call('list')).plugins[0].localVersion, '1.1.0');
     await call('uninstall', target);
     assert.equal((await call('list')).plugins[0].installed, false);
     await call('removeSource', { name: 'test-store' });
@@ -123,5 +129,76 @@ test('stale project handles cannot modify another project', async (t) => {
   await assert.rejects(
     call('importSkill', { cwd: root, target: 'other', scope: 'project', files: { 'SKILL.md': 'name: wrong' } }),
     { code: 'codex-target-changed' },
+  );
+});
+
+test('public GitHub skills preview stays pinned to HEAD and rejects links', async () => {
+  const { githubSkills } = await import('../agent-host/lib/agents/codex-github.js');
+  const sha = 'a'.repeat(40);
+  const get = async (url) => {
+    if (url.endsWith('/commits/HEAD')) return { sha };
+    if (url.endsWith('/git/trees/' + sha + '?recursive=1'))
+      return {
+        tree: [
+          { type: 'blob', mode: '100644', path: 'skills/.curated/demo/SKILL.md', size: 4 },
+          { type: 'blob', mode: '100644', path: 'skills/.curated/demo2/SKILL.md', size: 4 },
+          { type: 'blob', mode: '120000', path: 'skills/.curated/demo2/link', size: 4 },
+          { type: 'blob', mode: '100644', path: 'private/SKILL.md', size: 4 },
+        ],
+      };
+    assert.equal(url, 'https://raw.githubusercontent.com/openai/skills/' + sha + '/skills/.curated/demo/SKILL.md');
+    return 'Demo';
+  };
+  const list = await githubSkills({ repo: 'openai/skills' }, get);
+  assert.deepEqual(list.paths, ['skills/.curated/demo', 'skills/.curated/demo2']);
+  const item = await githubSkills({ repo: 'openai/skills', folder: list.paths[0], revision: sha }, get);
+  assert.deepEqual(item.files, { 'SKILL.md': 'Demo' });
+  await assert.rejects(githubSkills({ repo: 'https://user:pass@example.org/root' }, get));
+  for (const folder of ['private', list.paths[1]])
+    await assert.rejects(githubSkills({ repo: 'openai/skills', folder, revision: sha }, get), {
+      code: 'bad-request',
+    });
+  await assert.rejects(githubSkills({ repo: 'openai/skills', folder: list.paths[0], revision: 'old' }, get), {
+    code: 'source-changed',
+  });
+});
+
+test('skill assets are retained as bytes, nested private files are rejected', async (t) => {
+  const { root } = await fixture(t);
+  const { importPackage } = await import('../agent-host/lib/agents/codex-import.js');
+  const files = {
+    'SKILL.md': '---\nname: sample\ndescription: Test\n---\nTest',
+    'assets/logo.png': { base64: 'iVBORw0KGgo=' },
+  };
+  const result = await importPackage({ action: 'importSkill', files }, { HOME: root });
+  const { readFile } = await import('node:fs/promises');
+  assert.equal((await readFile(join(result.path, '../assets/logo.png'))).toString('base64'), 'iVBORw0KGgo=');
+  await assert.rejects(
+    importPackage({ action: 'importSkill', files: { ...files, 'scripts/.env': 'TOKEN=a' } }, { HOME: root }),
+    { code: 'bad-request' },
+  );
+});
+
+test('GitHub source cannot include credentials', async (t) => {
+  const { call } = await fixture(t);
+  await assert.rejects(
+    call('addSource', { source: 'https://user:secret@github.com/acme/example' }, 'missing-dsh-test-bin'),
+    { code: 'bad-request' },
+  );
+});
+
+test('local skill round trips with native discovery and removal', { skip: !process.env.TEST_CODEX }, async (t) => {
+  const { call } = await fixture(t);
+  const files = { 'SKILL.md': '---\nname: sample\ndescription: A sample\n---\nExample' };
+  const { path } = await call('importSkill', { scope: 'user', files });
+  assert.ok((await call('list')).skills.some((s) => s.path === path));
+  assert.equal((await call('readSkill', { path })).text, files['SKILL.md']);
+  await call('skill', { path, enabled: false });
+  assert.equal((await call('list')).skills.find((s) => s.path === path).enabled, false);
+  await call('skill', { path, enabled: true });
+  await call('deleteSkill', { path, confirmed: true });
+  assert.equal(
+    (await call('list')).skills.some((s) => s.path === path),
+    false,
   );
 });
