@@ -53,7 +53,7 @@ List<RowData> codexRows(RowData data, int tab, String query) {
 // from the local RPC even when a remote marketplace omits a cached plugin.
 RowData mergeCodexSections(RowData pages) {
   final snapshot = pages['snapshot'] as RowData?;
-  final market = pages['market'] as RowData?;
+  final market = (pages['market'] ?? pages['localMarket']) as RowData?;
   final installed = pages['installed'] as RowData?;
   final skills = pages['skills'] as RowData?;
   final rows = (market?['plugins'] as List? ?? []).whereType<RowData>();
@@ -315,7 +315,7 @@ class _CenterState extends ConsumerState<_Center> {
 
     if (pages.isEmpty) await fetch('snapshot');
     if (!valid() || legacy) return;
-    await Future.wait([fetch('skills'), fetch('installed'), fetch('market')]);
+    await Future.wait([fetch('skills'), fetch('installed'), fetch('localMarket'), fetch('market')]);
   }
 
   Future<bool> confirm(String title, String text) async {
@@ -484,7 +484,7 @@ class _CenterState extends ConsumerState<_Center> {
       for (final (index, p) in items.indexed) {
         if (!current) return;
         setState(() => progress = "${index + 1}/${items.length} · ${p['name']}");
-        final args = {'plugin': p['id']};
+        final args = {'plugin': p['id'], 'localMarket': p['localMarket'] == true};
         try {
           final detail = (await call('details', args))['plugin'] as Map;
           final components = codexComponents(detail);
@@ -728,7 +728,8 @@ class _CenterState extends ConsumerState<_Center> {
           'SKILL.md': text.replaceFirst(RegExp(r'^name:.*$', multiLine: true), 'name: $copy'),
         }, origin: name);
       }
-      final d = (await call('details', {'plugin': row['id']}))['plugin'] as Map;
+      final d =
+          (await call('details', {'plugin': row['id'], 'localMarket': row['localMarket'] == true}))['plugin'] as Map;
       if (!mounted || !current) return;
       final components = codexComponents(d);
       final desc = [
@@ -751,7 +752,12 @@ class _CenterState extends ConsumerState<_Center> {
         await confirm(name, desc);
         return;
       }
-      await change(installed ? 'uninstall' : 'install', {'plugin': row['id']}, '$title · $name', desc);
+      await change(
+        installed ? 'uninstall' : 'install',
+        {'plugin': row['id'], 'localMarket': row['localMarket'] == true},
+        '$title · $name',
+        desc,
+      );
     } catch (e) {
       if (current) setState(() => error = reason(e));
     }

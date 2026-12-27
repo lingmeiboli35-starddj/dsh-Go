@@ -43,7 +43,15 @@ async function projectId(cwd, { exe, env }) {
 // A short-lived stdio session. Listing RPCs share one startup, writes get their own session.
 async function withServer({ exe, env }, fn, deadline = 75000) {
   if (!exe) throw new AgentError('codex-missing', 'Codex executable not found');
-  const child = spawn(exe, ['app-server'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  // Avoid opening the bridge installation tree as a workspace on phones.
+  // The project is sent explicitly in cwds. Bound Rust worker fan-out under PRoot.
+  const phone = Boolean(env.DSH_GO_RUNTIME_ROOT);
+  const child = spawn(exe, ['app-server'], {
+    cwd: phone && env.HOME ? env.HOME : undefined,
+    env: phone ? { TOKIO_WORKER_THREADS: '2', RAYON_NUM_THREADS: '2', ...env } : env,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
   const lines = createInterface({ input: child.stdout });
   const pending = new Map();
   let failed,
@@ -89,10 +97,12 @@ async function withServer({ exe, env }, fn, deadline = 75000) {
       child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
     });
   }
-  const timer = setTimeout(
-    () => stop(new AgentError('codex-timeout', 'Refresh to check the result before retrying')),
-    deadline,
-  );
+  const timer = setTimeout(() => {
+    const methods = [...new Set([...pending.values()].map((task) => task.method))].join(', ');
+    stop(
+      new AgentError('codex-timeout', 'Codex · ' + (methods || 'startup') + ' · ' + deadline / 1000 + ' s'),
+    );
+  }, deadline);
   try {
     const info = await rpc('initialize', { clientInfo: { name: 'dsh-go', version: '1' } });
     child.stdin.write('{"method":"initialized"}\n');
@@ -109,7 +119,9 @@ const readers = new Map();
 function catalogResult(catalog) {
   const markets = catalog.marketplaces ?? [];
   return {
-    plugins: markets.flatMap((m) => m.plugins.map((p) => ({ ...p, market: m.name }))),
+    plugins: markets.flatMap((m) =>
+      m.plugins.map((p) => ({ ...p, market: m.name, localMarket: Boolean(m.path) })),
+    ),
     sources: markets.map((m) => m.name),
     errors: (catalog.marketplaceLoadErrors ?? []).map((e) => e.message),
   };
@@ -153,6 +165,7 @@ function summary(row) {
     scope,
     path,
     pluginId,
+    localMarket: row.localMarket,
     source: row.source?.path ? { path: row.source.path } : undefined,
     interface: meta
       ? {
@@ -168,7 +181,7 @@ function summary(row) {
 async function readSection(input, context, target, cwds) {
   const { section, refresh } = input;
   if (section === 'snapshot') return { target, section, ...(await localSnapshot(context.env, input.cwd)) };
-  if (!['skills', 'installed', 'market'].includes(section)) throw bad();
+  if (!['skills', 'installed', 'localMarket', 'market'].includes(section)) throw bad();
   let pool = readers.get(target);
   if (!pool) {
     const ready = Promise.withResolvers(),
@@ -204,7 +217,12 @@ async function readSection(input, context, target, cwds) {
         const catalog =
           section === 'installed'
             ? await rpc('plugin/installed', { cwds })
-            : await rpc('plugin/list', { cwds, forceRefetch: refresh === true });
+            : await rpc('plugin/list', {
+                cwds,
+                ...(section === 'localMarket'
+                  ? { marketplaceKinds: ['local'] }
+                  : { forceRefetch: refresh === true }),
+              });
         const result = catalogResult(catalog);
         return { ...header, ...result, plugins: result.plugins.map(summary) };
       };
@@ -242,6 +260,10 @@ async function run(input, context) {
   const cwds = cwd ? [cwd] : [];
   if (action === 'list' && input.section) return readSection(input, context, target, cwds);
   if (action !== 'list') readers.delete(target);
+  if (action === 'importSkill') {
+    if (!context.exe) throw new AgentError('codex-missing', 'Codex executable not found');
+    return importPackage(input, context.env);
+  }
   return withServer(context, async (rpc, info) => {
     if (['skill', 'readSkill', 'deleteSkill'].includes(action)) {
       const { data } = await rpc('skills/list', { cwds, forceReload: true });
@@ -259,13 +281,19 @@ async function run(input, context) {
       if (skill.scope === 'system' || typeof enabled !== 'boolean') throw bad();
       return rpc('skills/config/write', { path: skill.path, enabled });
     }
-    if (action === 'importSkill' || action === 'compose') return importPackage(input, context.env, rpc);
+    if (action === 'compose') return importPackage(input, context.env, rpc);
     if (action === 'addSource') {
       return rpc('marketplace/add', { source });
     }
     const catalog = ['toggle', 'uninstall'].includes(action)
       ? await rpc('plugin/installed', { cwds })
-      : await rpc('plugin/list', { cwds, forceRefetch: input.refresh === true });
+      : await rpc('plugin/list', {
+          cwds,
+          forceRefetch: input.refresh === true,
+          ...(input.localMarket === true || ['removeSource', 'refreshSource'].includes(action)
+            ? { marketplaceKinds: ['local'] }
+            : {}),
+        });
     const markets = catalog.marketplaces;
     const result = catalogResult(catalog);
     const plugins = result.plugins;

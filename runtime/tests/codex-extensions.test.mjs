@@ -71,7 +71,9 @@ test(
     await call('addSource', { source: market });
     const target = { plugin: 'demo@test-store' };
     assert.equal((await call('list')).plugins[0].installed, false);
-    await call('install', target);
+    const local = await call('list', { section: 'localMarket' });
+    assert.equal(local.plugins[0].localMarket, true);
+    await call('install', { ...target, localMarket: true });
     const listing = await call('list');
     assert.equal(listing.plugins[0].enabled, true);
     assert.ok(listing.skills.some((s) => s.name === 'demo:greet'));
