@@ -42,6 +42,7 @@ import { activeApiKey, agyApiKeyEnv, API_KEY_BACKENDS, listApiKeys, removeApiKey
 import { attachCustomAcpEnv, attachPresetAcpChannel, channelHomeSlug, cleanChannelHome, resolveAcpChannelEnv, resolveQwenArgs } from './acp-env.js';
 import { detectOAuth, nativeProtocolOf } from './oauth-detect.js';
 import { Asks, permissionOf } from './asks.js';
+import { extensions } from './codex-extensions.js';
 import { AgentError } from './errors.js';
 import { createHandoff } from './handoff.js';
 import { decodeImages, imageLimits, StagedImages } from './image-input.js';
@@ -1112,6 +1113,13 @@ export class AgentHub {
   }
 
   /** Each backend owns one install job; joining callers share only that job's progress. */
+  async codexExtensions(message) {
+    await this.#cliPaths.all();
+    const snapshot = await this.#cliEnv.resolve();
+    const exe = this.#locateForBackend('codex', null, snapshot)?.executablePath;
+    return extensions(message, { exe, env: snapshot.env });
+  }
+
   async install(backendId, onProgress) {
     const { module, backends } = await this.#backends();
     const backend = backends.get(backendId);

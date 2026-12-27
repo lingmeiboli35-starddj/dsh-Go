@@ -1119,6 +1119,9 @@ class AgentChannel {
 
   Future<JsonMap> account(String key) async => asMapOrEmpty(await request('account', {'key': key}));
 
+  Future<JsonMap> codexExtensions(String action, [JsonMap args = const {}]) async =>
+      asMapOrEmpty(await request('codex-extensions', {...args, 'action': action}));
+
   Future<AgentInventory> inventory(String key) async =>
       AgentInventory.fromJson(await request('inventory', {'key': key}));
 

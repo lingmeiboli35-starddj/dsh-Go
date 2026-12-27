@@ -438,6 +438,9 @@ export function createAgentCommands(hub, {
       if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) throw bad('limit must be a positive integer');
       return hub.preview(str(message.backend, 128) ?? '', sessionId, { cwd: folderOf(str(message.cwd)), limit });
     },
+    'codex-extensions'(message) {
+      return hub.codexExtensions(message);
+    },
     async install(message) {
       const backend = str(message.backend, 128) ?? '';
       return hub.install(backend, progress => push({ op: 'install-progress', backend, requestId: message.id, ...progress }));
