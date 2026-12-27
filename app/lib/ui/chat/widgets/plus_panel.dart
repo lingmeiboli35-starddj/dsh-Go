@@ -73,6 +73,10 @@ final class CallChoice extends PlusChoice {
 }
 
 /// 「上下文」: what fills this conversation's context.
+final class CodexChoice extends PlusChoice {
+  const CodexChoice();
+}
+
 final class ContextChoice extends PlusChoice {
   const ContextChoice();
 }
@@ -197,6 +201,12 @@ class _PlusRoot extends ConsumerWidget {
             ],
           ),
         ),
+        if (backend == 'codex')
+          ListTile(
+            leading: const Icon(AppIcons.plugin),
+            title: Text('Codex · ${context.l10n.pluginsTitle}'),
+            onTap: () => Navigator.pop(context, const CodexChoice()),
+          ),
         _PluginTools(dsh: dsh, backend: backend),
         if (sessionId != null || contextUse.fraction != null) ...[
           const SizedBox(height: 16),

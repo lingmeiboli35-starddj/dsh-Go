@@ -45,6 +45,7 @@ import '../common/think_glyph.dart';
 import '../features/feature_widgets.dart';
 import '../features/schedule_editor/schedule_pickers.dart';
 import '../providers/provider_widgets.dart' show ProviderDot;
+import '../plugins/codex_extensions_page.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
@@ -174,8 +175,7 @@ class _AgentSettingsPageState extends ConsumerState<AgentSettingsPage> {
                 ),
               ],
             ),
-          ]
-          else
+          ] else
             FeatureMessage(
               icon: AppIcons.unsupported,
               title: snapshot.value == null ? l10n.agentSettingsUnavailable : l10n.agentSettingsGone,
@@ -201,7 +201,10 @@ class _AgentSettingsPageState extends ConsumerState<AgentSettingsPage> {
 
     return AppPage(
       title: backend.label,
-      actions: const [AgentRescanAction(buttonKey: ValueKey('agent-settings-rescan'))],
+      actions: [
+        if (_id == 'codex') const CodexExtensionsButton(),
+        const AgentRescanAction(buttonKey: ValueKey('agent-settings-rescan')),
+      ],
       hero: PageHero(
         leading: AgentMark(id: _id, label: backend.label, size: 56),
         title: backend.label,

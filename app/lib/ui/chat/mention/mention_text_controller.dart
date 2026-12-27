@@ -56,13 +56,15 @@ class MentionTextController extends TextEditingController {
 
   /// Replaces `[start, end)` with the reference [raw] (plus a space unless one
   /// follows) and puts the caret after it.
-  void insertMention(String raw, {required int start, required int end}) {
+  void insertMention(String raw, {required int start, required int end, bool skill = false}) {
     final current = value.text;
     final s = start.clamp(0, current.length);
     final e = end.clamp(s, current.length);
     final followedBySpace = e < current.length && _isSpace(current.codeUnitAt(e));
     final insert = followedBySpace ? raw : '$raw ';
-    final token = MentionToken.fromRaw(raw, s);
+    final token = skill
+        ? MentionToken(start: s, end: s + raw.length, kind: MentionKind.plugin, label: raw)
+        : MentionToken.fromRaw(raw, s);
     _incoming = token == null ? null : [token];
     value = TextEditingValue(
       text: current.replaceRange(s, e, insert),

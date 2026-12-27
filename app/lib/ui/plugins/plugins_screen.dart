@@ -22,6 +22,7 @@ import '../common/segmented_pill.dart';
 import '../features/feature_kit.dart';
 import '../shell/page_frame.dart';
 import '../theme/app_icons.dart';
+import 'codex_extensions_page.dart';
 import 'installed_tab.dart';
 import 'market_disclaimer.dart';
 import 'market_tab.dart';
@@ -225,6 +226,7 @@ class _PluginsScreenState extends ConsumerState<PluginsScreen> {
       title: l10n.pluginsTitle,
       subtitle: Text(_subtitle(host)),
       actions: [
+        const CodexExtensionsButton(),
         const AskAiButton(AskAiTopic.plugins),
         GlassIconButton(
           icon: AppIcons.refresh,

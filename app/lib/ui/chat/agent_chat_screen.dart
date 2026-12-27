@@ -83,6 +83,8 @@ import 'mention/mention_picker.dart';
 import 'mention/mention_text_controller.dart';
 import 'reply_feel.dart';
 import 'run_info.dart' show narrationOf, toolVerb;
+import '../plugins/codex_extensions_page.dart';
+import 'agent/codex_choices.dart';
 import 'slash_palette.dart';
 import 'tool_view.dart';
 import 'voice/chat_voice.dart';
@@ -90,7 +92,7 @@ import 'voice/voice_controller.dart';
 import 'widgets/activity_strip.dart';
 import 'widgets/attachments.dart';
 import 'widgets/notice_row.dart' show ErrorBanner;
-import 'widgets/plus_panel.dart' show AttachChoice, ContextChoice, NativeToolChoice, showPlusPanel;
+import 'widgets/plus_panel.dart' show AttachChoice, CodexChoice, ContextChoice, NativeToolChoice, showPlusPanel;
 import 'widgets/quote_chip.dart';
 import 'widgets/send_mode.dart';
 
@@ -163,12 +165,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     queryPluginMentions: ({required query, prefix, required scope}) {
       final bridge = ref.read(nativeBridgeProvider);
       if (bridge == null) return Future.value(DshGoMentionResult.empty);
-      return bridge.queryMentions(
-        query: query,
-        prefix: prefix,
-        scope: scope,
-        locale: ref.read(nativeLocaleProvider),
-      );
+      return bridge.queryMentions(query: query, prefix: prefix, scope: scope, locale: ref.read(nativeLocaleProvider));
     },
   );
 
@@ -643,6 +640,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
       dsh: false,
       backend: view.backendId,
     );
+    if (choice is CodexChoice && mounted && key == _draftKey) return showCodexExtensions(context, cwd: view.cwd);
     if (choice is ContextChoice && mounted && key == _draftKey) return showAgentUsageSheet(context);
     if (choice is NativeToolChoice && mounted && key == _draftKey) {
       return runNativeAction(
@@ -787,12 +785,25 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     final shown = caps.commands.isNotEmpty
         ? view
         : view.withCapabilities(caps.copyWith(commands: ref.read(agentChatDefaultsProvider(view.backendId)).commands));
-    final base = agentSlashCommands(
+    final commands = agentSlashCommands(
       context.l10n,
       shown,
       agent: _label(view.backendId),
       channels: agentHasChannels(_backendInfo(view.backendId)),
     );
+    final base = view.backendId != 'codex'
+        ? commands
+        : [
+            for (final name in ['plugins', 'skills'])
+              SlashCommand(
+                name: name,
+                label: name == 'plugins' ? context.l10n.pluginsTitle : context.l10n.agentContextSkills,
+                description: 'Codex',
+                kind: SlashCommandKind.app,
+                group: 'Codex',
+              ),
+            ...commands.where((c) => c.name != 'plugins' && c.name != 'skills'),
+          ];
     if (ref.read(nativeBridgeProvider) == null) return base;
     final plugins = ref.read(nativeSlashCommandsProvider(view.backendId));
     if (plugins.isEmpty) return base;
@@ -816,8 +827,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
     ];
   }
 
-  static IconData _slashIconOf(SlashCommand command) =>
-      command.kind == SlashCommandKind.plugin ? (command.nativeCommand?.icon ?? AppIcons.plugin) : agentSlashIcon(command);
+  static IconData _slashIconOf(SlashCommand command) => command.kind == SlashCommandKind.plugin
+      ? (command.nativeCommand?.icon ?? AppIcons.plugin)
+      : agentSlashIcon(command);
 
   AgentBackendInfo? _backendInfo(String backendId) =>
       ref.read(agentBackendsProvider).value?.backends.where((b) => b.id == backendId).firstOrNull;
@@ -838,6 +850,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
 
   /// One of the App's rows (or an agent command that needs a screen).
   void _runOwn(String name) {
+    final current = ref.read(agentChatProvider);
+    if (current.backendId == 'codex' && (name == 'plugins' || name == 'skills')) {
+      unawaited(showCodexExtensions(context, tab: name == 'skills' ? 2 : 0, cwd: current.cwd));
+      return;
+    }
     final view = ref.read(agentChatProvider);
     final backend = view.backendId;
     void push(Route<void> route) => unawaited(Navigator.of(context).push(route));
@@ -1222,6 +1239,7 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
               },
             ),
             composer: [
+              if (view.backendId == 'codex' && view.session != null && !answerInComposer) CodexChoices(input: _input),
               // Banners are capsules too: the pet stands on the topmost one
               // (an empty slot is 0 high).
               PetPerch(
@@ -1309,7 +1327,11 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                   decoratePanel: false,
                   deferEscapeToFocus: _focus,
                   onDismiss: _dismissSendToolbar,
-                  panel: SendModeToolbar(onPick: _pickSendToolbarMode, modes: _sendModes(view), onDictate: _dictateMore),
+                  panel: SendModeToolbar(
+                    onPick: _pickSendToolbarMode,
+                    modes: _sendModes(view),
+                    onDictate: _dictateMore,
+                  ),
                   bar: Composer(
                     key: ValueKey(_draftKey),
                     fullscreen: _fullscreenDraft,
@@ -1357,8 +1379,9 @@ class _AgentChatScreenState extends ConsumerState<AgentChatScreen> with WidgetsB
                     onKeyEvent: _composerKey,
                     onContentInserted: connected ? _pasteContent : null,
                     onDesktopPaste: isDesktop && connected ? _pasteDesktop : null,
-                    hasDesktopClipboardAttachment:
-                        isDesktop && connected ? () => ref.read(desktopClipboardProvider).hasAttachment() : null,
+                    hasDesktopClipboardAttachment: isDesktop && connected
+                        ? () => ref.read(desktopClipboardProvider).hasAttachment()
+                        : null,
                     hasAttachments: _drafts.isNotEmpty,
                     leading: TextFieldTapRegion(
                       groupId: _composerGroup,
