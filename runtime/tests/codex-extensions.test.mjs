@@ -301,3 +301,49 @@ test('official catalog uses pinned public metadata only and never grants an inst
   assert.equal((await officialCatalog({ name: p.name, revision: sha }, get)).description, 'Demo');
   await assert.rejects(officialCatalog({ name: '../etc', revision: sha }, get), { code: 'bad-request' });
 });
+
+test(
+  'a stalled market does not block local data, skill discovery or installed plugins',
+  { skip: process.platform === 'win32', timeout: 6000 },
+  async (t) => {
+    const { root } = await fixture(t);
+    const { extensions } = await import('../agent-host/lib/agents/codex-extensions.js');
+    const { readFile } = await import('node:fs/promises');
+    const exe = join(root, 'slow-catalog');
+    const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: join(root, 'codex') };
+    await mkdir(join(root, '.agents/skills/demo'), { recursive: true });
+    await writeFile(join(root, '.agents/skills/demo/SKILL.md'), '---\nname: demo\ndescription: Hello\n---');
+    await writeFile(join(env.CODEX_HOME, 'config.toml'), '[plugins."ok@store"]\nenabled = true\n');
+    await writeFile(
+      exe,
+      `#!/usr/bin/env node
+const fs=require('node:fs');
+fs.appendFileSync(process.env.HOME+'/launches','1');
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const {method,id}=JSON.parse(line);
+ if(!id)return;
+ const send=result=>console.log(JSON.stringify({id,result}));
+ if(method==='initialize')send({userAgent:'codex/0.177.4'});
+ if(method==='plugin/list')setTimeout(()=>send({marketplaces:[],marketplaceLoadErrors:[]}),1800);
+ if(method==='plugin/installed')send({marketplaces:[{name:'store',plugins:[{id:'ok@store',name:'ok',installed:true}]}]});
+ if(method==='skills/list')send({data:[{skills:[{name:'demo',enabled:true}]}]});
+});`,
+      { mode: 0o700 },
+    );
+    const request = (section) => extensions({ action: 'list', section }, { exe, env });
+    const local = await request('snapshot');
+    assert.equal(local.skills[0].name, 'demo');
+    assert.equal(local.plugins[0].id, 'ok@store');
+    await assert.rejects(readFile(join(root, 'launches')), { code: 'ENOENT' });
+    let finished = false;
+    const market = request('market').then(() => {
+      finished = true;
+    });
+    const [skills, installed] = await Promise.all([request('skills'), request('installed')]);
+    assert.equal(skills.skills[0].enabled, true);
+    assert.equal(installed.plugins[0].name, 'ok');
+    assert.equal(finished, false);
+    assert.equal(await readFile(join(root, 'launches'), 'utf8'), '1');
+    await market;
+  },
+);

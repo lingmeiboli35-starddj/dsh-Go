@@ -15,26 +15,80 @@ import '../remote/host_switcher.dart';
 import '../remote/remote_screen.dart';
 import '../theme/app_icons.dart';
 import 'codex_editor.dart';
+import 'codex_public_index.dart';
 
 typedef RowData = Map<String, dynamic>;
 
 List<RowData> codexRows(RowData data, int tab, String query) {
-  final list = (data[tab == 2 ? 'skills' : 'plugins'] as List? ?? const []).whereType<RowData>();
+  final list =
+      (data[tab == 2
+                      ? 'skills'
+                      : tab == 1 && data.containsKey('installedRows')
+                      ? 'installedRows'
+                      : 'plugins']
+                  as List? ??
+              const [])
+          .whereType<RowData>();
   final search = query.trim().toLowerCase();
   return list
       .where(
         (p) =>
             (tab != 1 || p['installed'] == true) &&
-            [
-              p['name'],
-              p['market'],
-              p['description'],
-              p['pluginId'],
-              p['keywords'],
-              p['interface'],
-            ].join(' ').toLowerCase().contains(search),
+            (search.isEmpty ||
+                [
+                  p['name'],
+                  p['market'],
+                  p['description'],
+                  p['pluginId'],
+                  p['keywords'],
+                  p['interface']?['displayName'],
+                  p['interface']?['shortDescription'],
+                  p['interface']?['category'],
+                ].join(' ').toLowerCase().contains(search)),
       )
       .toList();
+}
+
+// A delayed result may only replace its own section. Installed state comes
+// from the local RPC even when a remote marketplace omits a cached plugin.
+RowData mergeCodexSections(RowData pages) {
+  final snapshot = pages['snapshot'] as RowData?;
+  final market = pages['market'] as RowData?;
+  final installed = pages['installed'] as RowData?;
+  final skills = pages['skills'] as RowData?;
+  final rows = (market?['plugins'] as List? ?? []).whereType<RowData>();
+  final byId = {for (final p in rows) p['id']: p};
+  final local = <dynamic, RowData>{
+    for (final p in rows)
+      if (p['installed'] == true) p['id']: p,
+  };
+  for (final p in ((installed ?? (market == null ? snapshot : null))?['plugins'] as List? ?? []).whereType<RowData>()) {
+    if (p['installed'] != true) continue;
+    final matched = byId[p['id']];
+    local[p['id']] = {...?matched, ...p, if (matched?['version'] != null) 'version': matched!['version']};
+  }
+  final catalog = <RowData>[for (final row in rows) local[row['id']] ?? row];
+  if (!catalog.any((p) => p['market'] == 'openai-curated')) {
+    catalog.addAll([
+      for (final e in codexPublicIndex.entries)
+        if (!local.containsKey('${e.key}@openai-curated'))
+          {
+            'name': e.key,
+            'market': 'OpenAI · GitHub',
+            'preview': true,
+            'interface': {'category': e.value},
+          },
+    ]);
+  }
+  return {
+    'target': (skills ?? installed ?? market ?? snapshot)?['target'],
+    'version': (skills ?? installed ?? market)?['version'],
+    'plugins': catalog,
+    'installedRows': local.values.toList(),
+    'skills': (skills ?? snapshot)?['skills'] ?? const [],
+    'sources': market?['sources'] ?? installed?['sources'] ?? const [],
+    'errors': market?['errors'] ?? const [],
+  };
 }
 
 List<RowData> codexUpdateCandidates(RowData data) => codexRows(data, 1, '')
@@ -107,7 +161,11 @@ class _ExtensionsState extends ConsumerState<CodexExtensionsPage> {
         ),
       );
     }
-    final backend = ref.watch(agentBackendsProvider).asData?.value?.backends.where((b) => b.id == 'codex').firstOrNull;
+    final backend = ref
+        .watch(agentBackendsScanProvider.select((v) => v.snapshot))
+        ?.backends
+        .where((b) => b.id == 'codex')
+        .firstOrNull;
     if (backend != null && !backend.installed && !backend.isChecking) {
       final l = context.l10n;
       return Scaffold(
@@ -155,7 +213,25 @@ class _Center extends ConsumerStatefulWidget {
 class _CenterState extends ConsumerState<_Center> {
   late final AgentChannel channel = widget.client.openAgentChannel();
   late String? cwd = widget.cwd;
-  RowData data = {};
+  final pages = <String, dynamic>{};
+  RowData data = mergeCodexSections({});
+  int generation = 0;
+  final loading = <String>{};
+  final failures = <String, String>{};
+  Timer? debounce;
+  final installedNames = <String, List<String>>{};
+  Set<String> categories = {};
+  List<RowData> candidates = [];
+  void indexRows() {
+    data = mergeCodexSections(pages);
+    categories = codexRows(data, 0, '').map((p) => p['interface']?['category']).whereType<String>().toSet();
+    candidates = codexUpdateCandidates(data);
+    installedNames.clear();
+    for (final p in codexRows(data, 1, '')) {
+      (installedNames[p['market']] ??= []).add(p['name']);
+    }
+  }
+
   bool busy = false;
   String? error, progress;
   String query = '';
@@ -170,6 +246,7 @@ class _CenterState extends ConsumerState<_Center> {
 
   @override
   void dispose() {
+    debounce?.cancel();
     unawaited(channel.dispose());
     super.dispose();
   }
@@ -182,27 +259,63 @@ class _CenterState extends ConsumerState<_Center> {
 
   String reason(Object e) => agentOpUnsupported(e) ? context.l10n.agentSettingsUpdateHint : e.toString();
   Future<void> load({bool refresh = false}) async {
-    if (busy) return;
+    if (busy || !current) return;
+    final request = ++generation;
+    bool valid() => current && request == generation;
     setState(() {
-      busy = true;
       error = null;
+      failures.clear();
+      loading
+        ..clear()
+        ..addAll(['skills', 'installed', 'market']);
     });
-    try {
-      final value = await call('list', {'refresh': refresh});
-      if (current) {
+    bool legacy = false;
+    Future<void> fetch(String section) async {
+      try {
+        final value = await call('list', {
+          'section': section,
+          'refresh': refresh,
+        }).timeout(Duration(seconds: section == 'snapshot' ? 4 : 18));
+        if (!valid()) return;
         setState(() {
-          data = value;
-          refreshed = DateTime.now();
-          if (!(value['sources'] as List? ?? []).contains(market)) market = null;
-          if (!codexRows(data, 0, '').any((e) => e['interface']?['category'] == category)) category = null;
+          if (value['section'] == null) {
+            // Older hosts return the combined payload. Do not start three duplicate scans.
+            legacy = true;
+            for (final k in ['skills', 'installed', 'market']) {
+              pages[k] = value;
+            }
+            loading.clear();
+          } else {
+            if (data['target'] != null && data['target'] != value['target']) {
+              pages.clear();
+            }
+            pages[section] = value;
+            if (section == 'market') {
+              if (!(value['sources'] as List? ?? []).contains(market)) market = null;
+            }
+          }
+          if (section != 'snapshot') refreshed = DateTime.now();
+          indexRows();
+          if (!categories.contains(category)) category = null;
+          loading.remove(section);
         });
-        ref.invalidate(agentInventoryProvider('codex'));
+      } catch (e) {
+        if (!valid()) return;
+        setState(() {
+          loading.remove(section);
+          if (section != 'snapshot') {
+            failures[section] = reason(e);
+            if (e is DshRemoteException && e.code == 'agent-backends/codex-missing') {
+              ref.read(agentBackendsScanProvider.notifier).ensureActivated();
+            }
+          }
+        });
       }
-    } catch (e) {
-      if (current) setState(() => error = reason(e));
-    } finally {
-      if (mounted) setState(() => busy = false);
     }
+
+    if (pages.isEmpty) await fetch('snapshot');
+    if (!valid() || legacy) return;
+    await Future.wait([fetch('skills'), fetch('installed'), fetch('market')]);
   }
 
   Future<bool> confirm(String title, String text) async {
@@ -279,7 +392,10 @@ class _CenterState extends ConsumerState<_Center> {
     } finally {
       if (mounted) setState(() => busy = false);
     }
-    if (current && error == null) await load();
+    if (current && error == null) {
+      ref.invalidate(agentInventoryProvider('codex'));
+      await load();
+    }
   }
 
   Future<RowData> read(String path) async =>
@@ -421,7 +537,7 @@ class _CenterState extends ConsumerState<_Center> {
     }
   }
 
-  Future<void> browseOfficial() async {
+  Future<void> browseOfficial([RowData? entry]) async {
     if (!current || busy) return;
     final l = context.l10n;
     final note = zh
@@ -432,58 +548,73 @@ class _CenterState extends ConsumerState<_Center> {
       error = null;
     });
     try {
-      final listing = await call('officialCatalog');
+      final RowData listing = entry != null
+          ? {'revision': codexPublicRevision, 'plugins': []}
+          : await call('officialCatalog')
+                .timeout(const Duration(seconds: 6))
+                .catchError(
+                  (Object _) => <String, dynamic>{
+                    'revision': codexPublicRevision,
+                    'plugins': [
+                      for (final e in codexPublicIndex.entries) {'name': e.key, 'category': e.value},
+                    ],
+                  },
+                );
       if (!mounted || !current) return;
       final plugins = (listing['plugins'] as List).whereType<RowData>().toList();
       var filter = '';
-      final selected = await showDialog<RowData>(
-        context: context,
-        builder: (ctx) => Dialog(
-          child: SizedBox(
-            width: 600,
-            height: 620,
-            child: StatefulBuilder(
-              builder: (ctx, redraw) {
-                final shown = plugins
-                    .where((p) => "${p['name']} ${p['category']}".toLowerCase().contains(filter))
-                    .toList();
-                return Column(
-                  children: [
-                    ListTile(
-                      title: const Text('Codex official · GitHub'),
-                      subtitle: Text(note),
-                      trailing: CloseButton(onPressed: () => Navigator.pop(ctx)),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: TextField(
-                        decoration: InputDecoration(
-                          prefixIcon: const Icon(Icons.search),
-                          hintText: l.activityVerbSearch,
+      final selected =
+          entry ??
+          await showDialog<RowData>(
+            context: context,
+            builder: (ctx) => Dialog(
+              child: SizedBox(
+                width: 600,
+                height: 620,
+                child: StatefulBuilder(
+                  builder: (ctx, redraw) {
+                    final shown = plugins
+                        .where((p) => "${p['name']} ${p['category']}".toLowerCase().contains(filter))
+                        .toList();
+                    return Column(
+                      children: [
+                        ListTile(
+                          title: const Text('Codex official · GitHub'),
+                          subtitle: Text(note),
+                          trailing: CloseButton(onPressed: () => Navigator.pop(ctx)),
                         ),
-                        onChanged: (v) => redraw(() => filter = v.trim().toLowerCase()),
-                      ),
-                    ),
-                    Expanded(
-                      child: ListView.builder(
-                        itemCount: shown.length,
-                        itemBuilder: (ctx, i) => ListTile(
-                          title: Text(shown[i]['name']),
-                          subtitle: Text(shown[i]['category'] ?? ''),
-                          trailing: const Icon(Icons.chevron_right),
-                          onTap: () => Navigator.pop(ctx, shown[i]),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: TextField(
+                            decoration: InputDecoration(
+                              prefixIcon: const Icon(Icons.search),
+                              hintText: l.activityVerbSearch,
+                            ),
+                            onChanged: (v) => redraw(() => filter = v.trim().toLowerCase()),
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
-                );
-              },
+                        Expanded(
+                          child: ListView.builder(
+                            itemCount: shown.length,
+                            itemBuilder: (ctx, i) => ListTile(
+                              title: Text(shown[i]['name']),
+                              subtitle: Text(shown[i]['category'] ?? ''),
+                              trailing: const Icon(Icons.chevron_right),
+                              onTap: () => Navigator.pop(ctx, shown[i]),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
             ),
-          ),
-        ),
-      );
+          );
       if (selected == null || !current) return;
-      final meta = await call('officialCatalog', {'name': selected['name'], 'revision': listing['revision']});
+      final meta = await call('officialCatalog', {'name': selected['name'], 'revision': listing['revision']})
+          .timeout(const Duration(seconds: 6))
+          .catchError((Object _) => <String, dynamic>{'description': zh ? '当前显示离线索引。' : 'Offline index.'});
       if (!mounted || !current) return;
       await showDialog<void>(
         context: context,
@@ -527,7 +658,8 @@ class _CenterState extends ConsumerState<_Center> {
         if (value == null || !current || busy) return;
         setState(() {
           cwd = value.trim().isEmpty ? null : value.trim();
-          data = {};
+          pages.clear();
+          indexRows();
           market = null;
           category = null;
           refreshed = null;
@@ -632,6 +764,8 @@ class _CenterState extends ConsumerState<_Center> {
     final origin = skill ? row['pluginId'] ?? row['scope'] : row['market'];
     final description = skill ? row['description'] : row['interface']?['shortDescription'];
     final system = skill && row['scope'] == 'system';
+    final preview = row['preview'] == true;
+    final snapshot = row['snapshot'] == true;
     return ListTile(
       leading: CircleAvatar(child: Icon(skill ? Icons.auto_awesome_outlined : AppIcons.plugin)),
       title: Text(skill ? name : row['interface']?['displayName'] ?? name),
@@ -640,14 +774,24 @@ class _CenterState extends ConsumerState<_Center> {
           origin,
           if (!skill) row['interface']?['category'],
           row['localVersion'] ?? row['version'],
+          if (preview) zh ? '公开预览' : 'Public preview',
+          if (snapshot) zh ? '本地记录，待核对' : 'Local record, unverified',
           if (installed && row['enabled'] == false) l.pluginsOffValue,
           description,
         ].whereType<String>().join(' · '),
         maxLines: 3,
         overflow: TextOverflow.ellipsis,
       ),
-      onTap: busy ? null : () => detail(row, skill),
-      trailing: system
+      onTap: busy || snapshot
+          ? null
+          : preview
+          ? () => browseOfficial({...row, 'category': row['interface']['category']})
+          : () => detail(row, skill),
+      trailing: preview
+          ? const Icon(Icons.info_outline)
+          : snapshot
+          ? const Icon(Icons.storage_outlined)
+          : system
           ? const Icon(Icons.lock_outline)
           : !installed
           ? IconButton(
@@ -708,17 +852,33 @@ class _CenterState extends ConsumerState<_Center> {
                   (category == null || p['interface']?['category'] == category)),
         )
         .toList();
+    final section = ['market', 'installed', 'skills'][tab];
+    final failed = failures[section];
     return RefreshIndicator(
       onRefresh: () => load(refresh: true),
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        itemCount: items.isEmpty ? 1 : items.length,
-        itemBuilder: (_, i) => items.isEmpty
-            ? Padding(
-                padding: const EdgeInsets.all(32),
-                child: Center(child: Text(busy ? '…' : l.pluginsNoSearchResults(query))),
-              )
-            : tile(items[i], tab == 2),
+        itemCount: (items.isEmpty ? 1 : items.length) + (failed == null ? 0 : 1),
+        itemBuilder: (_, i) {
+          if (failed != null && i == 0) {
+            return ListTile(
+              title: Text(zh ? '原生清单未刷新，保留可用内容' : 'Showing available entries', maxLines: 2),
+              subtitle: Text(failed, maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: TextButton(onPressed: busy ? null : () => load(refresh: true), child: Text(l.commonRetry)),
+            );
+          }
+          if (failed != null) i--;
+          return items.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Center(
+                    child: loading.contains(section)
+                        ? const CircularProgressIndicator()
+                        : Text(failed == null ? l.pluginsNoSearchResults(query) : ''),
+                  ),
+                )
+              : tile(items[i], tab == 2);
+        },
       ),
     );
   }
@@ -726,11 +886,11 @@ class _CenterState extends ConsumerState<_Center> {
   @override
   Widget build(BuildContext context) {
     final l = context.l10n;
-    final candidates = codexUpdateCandidates(data);
+
     final active = ref.watch(
       agentChatProvider.select((v) => v.backendId == 'codex' && v.session != null && v.cwd == cwd),
     );
-    final categories = codexRows(data, 0, '').map((p) => p['interface']?['category']).whereType<String>().toSet();
+
     final sources = (data['sources'] as List? ?? []).whereType<String>().toSet();
     return DefaultTabController(
       length: 4,
@@ -759,7 +919,7 @@ class _CenterState extends ConsumerState<_Center> {
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: l.pluginsRefresh,
-              onPressed: busy ? null : () => load(refresh: true),
+              onPressed: busy || loading.isNotEmpty ? null : () => load(refresh: true),
             ),
             PopupMenuButton<String>(
               enabled: !busy,
@@ -796,7 +956,7 @@ class _CenterState extends ConsumerState<_Center> {
             constraints: const BoxConstraints(maxWidth: 860),
             child: Column(
               children: [
-                if (busy) const LinearProgressIndicator(),
+                if (busy || loading.isNotEmpty) const LinearProgressIndicator(),
                 if (progress != null) Text(progress!),
                 if (error != null)
                   ListTile(
@@ -808,7 +968,12 @@ class _CenterState extends ConsumerState<_Center> {
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: TextField(
-                    onChanged: (v) => setState(() => query = v),
+                    onChanged: (v) {
+                      debounce?.cancel();
+                      debounce = Timer(const Duration(milliseconds: 110), () {
+                        if (mounted) setState(() => query = v);
+                      });
+                    },
                     decoration: InputDecoration(
                       prefixIcon: const Icon(Icons.search),
                       hintText: [l.activityVerbSearch, ?market, ?category].join(' · '),
@@ -852,9 +1017,7 @@ class _CenterState extends ConsumerState<_Center> {
                           for (final s in sources)
                             ListTile(
                               title: Text(s),
-                              subtitle: Text(
-                                codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', '),
-                              ),
+                              subtitle: Text((installedNames[s] ?? []).join(', ')),
                               trailing: s == 'openai-curated'
                                   ? const Icon(Icons.verified_outlined)
                                   : Row(
@@ -876,7 +1039,7 @@ class _CenterState extends ConsumerState<_Center> {
                                                   'removeSource',
                                                   {'name': s},
                                                   l.commonDelete,
-                                                  "$s\n${l.commonInstalled} · ${codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', ')}",
+                                                  "$s\n${l.commonInstalled} · ${(installedNames[s] ?? []).join(', ')}",
                                                 ),
                                         ),
                                       ],

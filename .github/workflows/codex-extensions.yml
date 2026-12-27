@@ -48,25 +48,26 @@ jobs:
         run: |
           bash runtime/build-runtime.sh arm64-v8a
           python3 -I tooling/check_runtime_bundle.py arm64
-      - name: Build a side-by-side arm64 debug APK
+      - name: Build a side-by-side arm64 release APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           if [ ! -d "$ANDROID_NDK_HOME" ]; then "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"; fi
           python3 -I runtime/tawcroot/build.py
           python3 -I runtime/root-pty/build.py
           cd app
-          DSH_SIDE_BUILD=1 flutter build apk --no-pub --debug --flavor arm64 --target-platform android-arm64
+          DSH_SIDE_BUILD=1 DSH_CODEX_PREVIEW=1 flutter build apk --no-pub --release --flavor arm64 --target-platform android-arm64
           cd build/app/outputs/flutter-apk
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$tools" verify app-arm64-debug.apk
-          "$(dirname "$tools")/aapt2" dump badging app-arm64-debug.apk > "$RUNNER_TEMP/badging"
-          grep -F "package: name='io.github.ccch1mneyyy.dsh_app.test'" "$RUNNER_TEMP/badging"
-          sha256sum app-arm64-debug.apk | tee SHA256SUMS
+          "$tools" verify app-arm64-release.apk
+          "$(dirname "$tools")/aapt2" dump badging app-arm64-release.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='io.github.ccch1mneyyy.dsh_app.codex'" "$RUNNER_TEMP/badging"
+          unzip -l app-arm64-release.apk | grep -F "lib/arm64-v8a/libapp.so"
+          sha256sum app-arm64-release.apk | tee SHA256SUMS
           sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dsh-go-codex-arm64-debug
+          name: dsh-go-codex-arm64-release
           path: |
-            app/build/app/outputs/flutter-apk/app-arm64-debug.apk
+            app/build/app/outputs/flutter-apk/app-arm64-release.apk
             app/build/app/outputs/flutter-apk/SHA256SUMS
           if-no-files-found: error

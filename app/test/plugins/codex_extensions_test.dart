@@ -4,6 +4,43 @@ import 'package:dsh_app/ui/plugins/codex_editor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('local installation and skills remain visible during marketplace failure', () {
+    final pages = <String, dynamic>{
+      'snapshot': {
+        'target': 'abc',
+        'plugins': [
+          {'id': 'demo@local', 'name': 'demo', 'installed': true, 'snapshot': true},
+        ],
+        'skills': [
+          {'name': 'quick', 'snapshot': true},
+        ],
+      },
+    };
+    final snapshot = mergeCodexSections(pages);
+    expect(codexRows(snapshot, 1, '').single['snapshot'], true);
+    expect(codexRows(snapshot, 2, '').single['name'], 'quick');
+    expect(codexRows(snapshot, 0, 'linear').first['preview'], true);
+    pages['installed'] = {
+      'plugins': [
+        {'id': 'demo@local', 'name': 'demo', 'enabled': true, 'installed': true},
+      ],
+    };
+    pages['skills'] = {
+      'skills': [
+        {'name': 'native'},
+      ],
+    };
+    pages['market'] = {
+      'plugins': [
+        {'id': 'other@local', 'name': 'other', 'market': 'local'},
+      ],
+    };
+    final ready = mergeCodexSections(pages);
+    expect(codexRows(ready, 1, '').single['enabled'], true);
+    expect(codexRows(ready, 2, '').single['name'], 'native');
+    expect(codexRows(ready, 0, 'other').single['name'], 'other');
+  });
+
   test('selects installed plugins without mixing market or skill rows', () {
     const data = {
       'plugins': [

@@ -20,7 +20,7 @@ final _enabledSkills = FutureProvider.autoDispose.family<Set<String>, String?>((
   if (host == null) return <String>{};
   final channel = host.client.openAgentChannel();
   try {
-    final response = await channel.codexExtensions('list', {'cwd': ?cwd});
+    final response = await channel.codexExtensions('list', {'cwd': ?cwd, 'section': 'skills'});
     return enabledCodexSkills(response['skills'] as List? ?? []);
   } finally {
     await channel.dispose();

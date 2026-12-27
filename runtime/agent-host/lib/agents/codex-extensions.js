@@ -1,6 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { createHmac, randomBytes } from 'node:crypto';
 import { parse } from 'node:path';
+import { localSnapshot } from './codex-snapshot.js';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
@@ -39,8 +40,8 @@ async function projectId(cwd, { exe, env }) {
     .digest('hex');
 }
 
-// One bounded stdio server per operation. Never expose raw RPC or launch a conversation.
-async function withServer({ exe, env }, fn) {
+// A short-lived stdio session. Listing RPCs share one startup, writes get their own session.
+async function withServer({ exe, env }, fn, deadline = 75000) {
   if (!exe) throw new AgentError('codex-missing', 'Codex executable not found');
   const child = spawn(exe, ['app-server'], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout });
@@ -90,7 +91,7 @@ async function withServer({ exe, env }, fn) {
   }
   const timer = setTimeout(
     () => stop(new AgentError('codex-timeout', 'Refresh to check the result before retrying')),
-    75000,
+    deadline,
   );
   try {
     const info = await rpc('initialize', { clientInfo: { name: 'dsh-go', version: '1' } });
@@ -101,6 +102,121 @@ async function withServer({ exe, env }, fn) {
     lines.close();
     child.stdin.end();
     child.kill();
+  }
+}
+
+const readers = new Map();
+function catalogResult(catalog) {
+  const markets = catalog.marketplaces ?? [];
+  return {
+    plugins: markets.flatMap((m) => m.plugins.map((p) => ({ ...p, market: m.name }))),
+    sources: markets.map((m) => m.name),
+    errors: (catalog.marketplaceLoadErrors ?? []).map((e) => e.message),
+  };
+}
+
+// Omit screenshots, icon blobs and item detail fields from list frames.
+function summary(row) {
+  const {
+    id,
+    name,
+    installed,
+    enabled,
+    market,
+    description,
+    version,
+    localVersion,
+    authPolicy,
+    installPolicy,
+    availability,
+    disabledReason,
+    keywords,
+    scope,
+    path,
+    pluginId,
+  } = row;
+  const meta = row.interface;
+  return {
+    id,
+    name,
+    installed,
+    enabled,
+    market,
+    description,
+    version,
+    localVersion,
+    authPolicy,
+    installPolicy,
+    availability,
+    disabledReason,
+    keywords,
+    scope,
+    path,
+    pluginId,
+    source: row.source?.path ? { path: row.source.path } : undefined,
+    interface: meta
+      ? {
+          displayName: meta.displayName,
+          category: meta.category,
+          shortDescription: meta.shortDescription,
+          developerName: meta.developerName,
+        }
+      : undefined,
+  };
+}
+
+async function readSection(input, context, target, cwds) {
+  const { section, refresh } = input;
+  if (section === 'snapshot') return { target, section, ...(await localSnapshot(context.env, input.cwd)) };
+  if (!['skills', 'installed', 'market'].includes(section)) throw bad();
+  let pool = readers.get(target);
+  if (!pool) {
+    const ready = Promise.withResolvers(),
+      done = Promise.withResolvers();
+    pool = { ready: ready.promise, done, requests: new Map(), active: 0 };
+    readers.set(target, pool);
+    const instance = pool;
+    withServer(
+      context,
+      async (rpc, info) => {
+        ready.resolve({ rpc, info });
+        return done.promise;
+      },
+      15000,
+    )
+      .catch((error) => ready.reject(error))
+      .finally(() => {
+        if (readers.get(target) === instance) readers.delete(target);
+      });
+  }
+  clearTimeout(pool.idle);
+  pool.active++;
+  try {
+    const { rpc, info } = await pool.ready;
+    const key = section + (refresh ? '!' : '');
+    if (!pool.requests.has(key)) {
+      const get = async () => {
+        const header = { section, target, version: info.userAgent?.split(' ')[0] };
+        if (section === 'skills') {
+          const result = await rpc('skills/list', { cwds, forceReload: refresh === true });
+          return { ...header, skills: result.data.flatMap((d) => d.skills).map(summary) };
+        }
+        const catalog =
+          section === 'installed'
+            ? await rpc('plugin/installed', { cwds })
+            : await rpc('plugin/list', { cwds, forceRefetch: refresh === true });
+        const result = catalogResult(catalog);
+        return { ...header, ...result, plugins: result.plugins.map(summary) };
+      };
+      pool.requests.set(key, get());
+    }
+    return await pool.requests.get(key);
+  } finally {
+    if (--pool.active === 0)
+      pool.idle = setTimeout(() => {
+        if (readers.get(target) === pool) readers.delete(target);
+        pool.done.resolve();
+      }, 150);
   }
 }
 
@@ -124,36 +240,43 @@ async function run(input, context) {
   if (action === 'githubSkills') return githubSkills(input);
   if (action === 'officialCatalog') return officialCatalog(input);
   const cwds = cwd ? [cwd] : [];
+  if (action === 'list' && input.section) return readSection(input, context, target, cwds);
+  if (action !== 'list') readers.delete(target);
   return withServer(context, async (rpc, info) => {
+    if (['skill', 'readSkill', 'deleteSkill'].includes(action)) {
+      const { data } = await rpc('skills/list', { cwds, forceReload: true });
+      const skill = data.flatMap((d) => d.skills).find((s) => s.path === input.path);
+      if (!skill) throw bad();
+      if (action !== 'skill') {
+        let version;
+        if (skill.pluginId && input.bundle) {
+          const local = await rpc('plugin/installed', { cwds }).catch(() => null);
+          if (local)
+            version = catalogResult(local).plugins.find((p) => p.id === skill.pluginId)?.localVersion;
+        }
+        return skillFile(input, skill, context.env, version);
+      }
+      if (skill.scope === 'system' || typeof enabled !== 'boolean') throw bad();
+      return rpc('skills/config/write', { path: skill.path, enabled });
+    }
     if (action === 'importSkill' || action === 'compose') return importPackage(input, context.env, rpc);
     if (action === 'addSource') {
       return rpc('marketplace/add', { source });
     }
-    const catalog = await rpc('plugin/list', { cwds, forceRefetch: input.refresh === true });
+    const catalog = ['toggle', 'uninstall'].includes(action)
+      ? await rpc('plugin/installed', { cwds })
+      : await rpc('plugin/list', { cwds, forceRefetch: input.refresh === true });
     const markets = catalog.marketplaces;
-    const plugins = markets.flatMap((m) => m.plugins.map((p) => ({ ...p, market: m.name })));
-    if (['list', 'skill', 'readSkill', 'deleteSkill'].includes(action)) {
+    const result = catalogResult(catalog);
+    const plugins = result.plugins;
+    if (action === 'list') {
       const { data } = await rpc('skills/list', { cwds, forceReload: true });
-      const skills = data.flatMap((d) => d.skills);
-      if (action === 'list')
-        return {
-          target,
-          version: info.userAgent.split(' ')[0],
-          plugins,
-          skills,
-          sources: markets.map((m) => m.name),
-          errors: catalog.marketplaceLoadErrors.map((e) => e.message),
-        };
-      const skill = skills.find((s) => s.path === input.path);
-      if (skill && action !== 'skill')
-        return skillFile(
-          input,
-          skill,
-          context.env,
-          plugins.find((p) => p.id === skill.pluginId)?.localVersion,
-        );
-      if (!skill || skill.scope === 'system' || typeof enabled !== 'boolean') throw bad();
-      return rpc('skills/config/write', { path: skill.path, enabled });
+      return {
+        target,
+        version: info.userAgent.split(' ')[0],
+        ...result,
+        skills: data.flatMap((d) => d.skills),
+      };
     }
     if (action === 'removeSource' || action === 'refreshSource') {
       if (!markets.some((m) => m.name === name && m.path)) throw bad();
@@ -188,6 +311,9 @@ async function run(input, context) {
 }
 
 export async function extensions(input, context) {
+  // A slow catalog or GitHub download cannot consume the mutation queue.
+  if (['list', 'officialCatalog', 'githubSkills', 'readSkill', 'details'].includes(input.action))
+    return run(input, context);
   const key = context.env.CODEX_HOME || context.env.HOME || context.exe;
   const previous = locks.get(key);
   const next = (previous || Promise.resolve()).then(() => run(input, context));
