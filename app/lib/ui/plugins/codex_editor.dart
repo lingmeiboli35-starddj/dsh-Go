@@ -108,14 +108,14 @@ String codexMcpConfig(String name, String address) {
 class CodexEditor extends StatefulWidget {
   const CodexEditor({super.key, required this.skills, required this.read});
   final List<Map<String, dynamic>> skills;
-  final Future<String> Function(String) read;
+  final Future<Map<String, dynamic>> Function(String) read;
   @override
   State<CodexEditor> createState() => _Editor();
 }
 
 class _Editor extends State<CodexEditor> {
   final selected = <String>{};
-  final edited = <String, String>{};
+  final edited = <String, Map<String, dynamic>>{};
   String mcpName = '', mcpUrl = '';
   Future<void> edit(String path) async {
     setState(() {
@@ -125,15 +125,35 @@ class _Editor extends State<CodexEditor> {
     try {
       final original = edited[path] ?? await widget.read(path);
       if (!mounted) return;
+      final choices = original.keys
+          .where(
+            (k) =>
+                original[k] is String &&
+                (k == 'SKILL.md' || k.startsWith('scripts/') || k.startsWith('references/') || k.startsWith('agents/')),
+          )
+          .toList();
+      final file = choices.length == 1
+          ? choices.single
+          : await showDialog<String>(
+              context: context,
+              builder: (ctx) => SimpleDialog(
+                title: Text(context.l10n.commonCopy),
+                children: [
+                  for (final key in choices)
+                    SimpleDialogOption(onPressed: () => Navigator.pop(ctx, key), child: Text(key)),
+                ],
+              ),
+            );
+      if (file == null || !mounted) return;
       final value = await codexText(
         context,
-        'SKILL.md · ${context.l10n.commonCopy}',
-        initial: original,
+        '$file · ${context.l10n.commonCopy}',
+        initial: original[file],
         multiline: true,
       );
       if (value != null && mounted) {
         setState(() {
-          edited[path] = value;
+          edited[path] = {...original, file: value};
           selected.add(path);
         });
       }
@@ -150,11 +170,14 @@ class _Editor extends State<CodexEditor> {
   Future<void> save() async {
     setState(() => busy = true);
     try {
-      final files = <String, String>{};
+      final files = <String, dynamic>{};
       for (final item in widget.skills.where((e) => selected.contains(e['path']))) {
-        final key = 'skills/${item['name'].toString().split(':').last}/SKILL.md';
-        if (files.containsKey(key)) throw FormatException(key);
-        files[key] = edited[item['path']] ?? await widget.read(item['path']);
+        final folder = 'skills/${item['name'].toString().split(':').last}';
+        if (files.containsKey('$folder/SKILL.md')) throw FormatException(folder);
+        final copy = edited[item['path']] ?? await widget.read(item['path']);
+        for (final entry in copy.entries) {
+          files['$folder/${entry.key}'] = entry.value;
+        }
       }
       if (mcpName.isNotEmpty || mcpUrl.isNotEmpty) {
         files['.mcp.json'] = codexMcpConfig(mcpName, mcpUrl);

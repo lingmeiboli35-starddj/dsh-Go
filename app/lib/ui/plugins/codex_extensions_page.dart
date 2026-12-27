@@ -8,7 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../state/agent_backend_state.dart';
 import '../../state/agent_settings_state.dart';
+import '../../state/hosts_state.dart';
 import '../remote/agent_inventory_pages.dart';
+import '../remote/agent_settings_page.dart';
+import '../remote/host_switcher.dart';
+import '../remote/remote_screen.dart';
 import '../theme/app_icons.dart';
 import 'codex_editor.dart';
 
@@ -66,25 +70,73 @@ class CodexExtensionsButton extends StatelessWidget {
   );
 }
 
-class CodexExtensionsPage extends ConsumerWidget {
+void _pickHost(BuildContext context) {
+  final nav = Navigator.of(context);
+  showHostSheet(
+    context,
+    onManage: () {
+      if (nav.mounted) nav.push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()));
+    },
+  );
+}
+
+class CodexExtensionsPage extends ConsumerStatefulWidget {
   const CodexExtensionsPage({super.key, this.tab = 0, this.cwd});
   final int tab;
   final String? cwd;
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<CodexExtensionsPage> createState() => _ExtensionsState();
+}
+
+class _ExtensionsState extends ConsumerState<CodexExtensionsPage> {
+  late final initialHost = ref.read(activeHostProvider);
+
+  @override
+  Widget build(BuildContext context) {
+    final original = ref.watch(activeHostProvider) == initialHost;
     final host = ref.watch(agentBackendsConnectionProvider);
     if (host == null) {
       return Scaffold(
         appBar: AppBar(title: const Text('Codex')),
-        body: Center(child: Text(context.l10n.pluginsOperationHostChanged)),
+        body: Center(
+          child: FilledButton.icon(
+            icon: const Icon(Icons.dns_outlined),
+            onPressed: () => _pickHost(context),
+            label: Text(context.l10n.remoteSwitchHost),
+          ),
+        ),
       );
     }
-    final project = cwd ?? ref.watch(agentNewChatCwdProvider);
+    final backend = ref.watch(agentBackendsProvider).asData?.value?.backends.where((b) => b.id == 'codex').firstOrNull;
+    if (backend != null && !backend.installed && !backend.isChecking) {
+      final l = context.l10n;
+      return Scaffold(
+        appBar: AppBar(title: const Text('Codex')),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextButton.icon(
+                onPressed: () => _pickHost(context),
+                icon: const Icon(Icons.dns_outlined),
+                label: Text(host.label),
+              ),
+              Text(l.agentBackendNotInstalled),
+              FilledButton(
+                onPressed: () => Navigator.push(context, AgentSettingsPage.route('codex')),
+                child: Text(l.agentSettingsInstall),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final project = original ? widget.cwd ?? ref.watch(agentNewChatCwdProvider) : null;
     return _Center(
       key: ValueKey((host.client, project)),
       client: host.client,
       label: host.label,
-      tab: tab,
+      tab: widget.tab,
       cwd: project,
     );
   }
@@ -107,7 +159,8 @@ class _CenterState extends ConsumerState<_Center> {
   bool busy = false;
   String? error, progress;
   String query = '';
-  String? market;
+  String? market, category;
+  DateTime? refreshed;
   bool get zh => context.l10n.localeName.startsWith('zh');
   @override
   void initState() {
@@ -137,7 +190,12 @@ class _CenterState extends ConsumerState<_Center> {
     try {
       final value = await call('list', {'refresh': refresh});
       if (current) {
-        setState(() => data = value);
+        setState(() {
+          data = value;
+          refreshed = DateTime.now();
+          if (!(value['sources'] as List? ?? []).contains(market)) market = null;
+          if (!codexRows(data, 0, '').any((e) => e['interface']?['category'] == category)) category = null;
+        });
         ref.invalidate(agentInventoryProvider('codex'));
       }
     } catch (e) {
@@ -179,7 +237,7 @@ class _CenterState extends ConsumerState<_Center> {
     try {
       final result = await call(action, args);
       if (!mounted || !current) return;
-      final installed = action == 'install';
+      final installed = action == 'install' || action == 'importSkill';
       final same =
           chat.backendId == 'codex' &&
           chat.session != null &&
@@ -187,7 +245,9 @@ class _CenterState extends ConsumerState<_Center> {
           ref.read(agentNewChatCwdProvider) == cwd &&
           chat.session?.key == ref.read(agentChatProvider).session?.key;
       final auth = result['appsNeedingAuth'] as List? ?? [];
-      final text = auth.isNotEmpty
+      final text = action == 'compose'
+          ? '${result['plugin']} · ${l.pluginsMarketTitle} → ${l.commonInstall}'
+          : auth.isNotEmpty
           ? (zh ? '请在 Codex 完成授权' : 'Complete authorization in Codex')
           : installed && same
           ? (zh ? '已安装，新会话生效' : 'Installed. Opens in a new chat.')
@@ -222,7 +282,8 @@ class _CenterState extends ConsumerState<_Center> {
     if (current && error == null) await load();
   }
 
-  Future<String> read(String path) async => (await call('readSkill', {'path': path}))['text'] as String;
+  Future<RowData> read(String path) async =>
+      RowData.from((await call('readSkill', {'path': path, 'bundle': true}))['files'] as Map);
   Future<void> skillImport(RowData files, {String origin = ''}) async {
     final l = context.l10n;
     var scope = 'user';
@@ -364,6 +425,15 @@ class _CenterState extends ConsumerState<_Center> {
     final l = context.l10n;
     try {
       if (kind == 'official' || kind == 'github') return await github(kind == 'official');
+      if (kind == 'host') {
+        _pickHost(context);
+        return;
+      }
+      if (kind == 'settings') {
+        await Navigator.push(context, AgentSettingsPage.route('codex'));
+        if (current) await load();
+        return;
+      }
       if (kind == 'project') {
         final value = await codexText(context, l.agentScopeProject, initial: cwd ?? '');
         if (value == null || !current || busy) return;
@@ -371,6 +441,8 @@ class _CenterState extends ConsumerState<_Center> {
           cwd = value.trim().isEmpty ? null : value.trim();
           data = {};
           market = null;
+          category = null;
+          refreshed = null;
         });
         return await load();
       }
@@ -426,18 +498,32 @@ class _CenterState extends ConsumerState<_Center> {
       if (skill) {
         final original = await read(row['path']);
         if (!mounted || !current) return;
-        final text = await codexText(context, '$name · ${l.commonCopy}', initial: original, multiline: true);
+        final text = await codexText(
+          context,
+          '$name · ${l.commonCopy}',
+          initial: original['SKILL.md'],
+          multiline: true,
+        );
         if (text == null || !mounted || !current) return;
         final copy = await codexText(context, l.agentEndpointName, initial: '${name.split(':').last}-copy');
         if (copy == null || !current) return;
-        return await skillImport({'SKILL.md': text.replaceFirst(RegExp(r'^name:.*$', multiLine: true), 'name: $copy')});
+        if (!RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$').hasMatch(copy)) throw FormatException(l.agentEndpointName);
+        return await skillImport({
+          ...original,
+          'SKILL.md': text.replaceFirst(RegExp(r'^name:.*$', multiLine: true), 'name: $copy'),
+        }, origin: name);
       }
       final d = (await call('details', {'plugin': row['id']}))['plugin'] as Map;
       if (!mounted || !current) return;
       final components = codexComponents(d);
       final desc = [
-        d['description'],
+        row['interface']?['displayName'],
+        d['description'] ?? row['interface']?['longDescription'] ?? row['interface']?['shortDescription'],
+        row['interface']?['developerName'],
+        row['interface']?['category'],
         row['market'],
+        row['source']?['path'],
+        row['availability'],
         row['version'] ?? row['localVersion'],
         row['installPolicy'],
         row['authPolicy'],
@@ -465,9 +551,15 @@ class _CenterState extends ConsumerState<_Center> {
     final system = skill && row['scope'] == 'system';
     return ListTile(
       leading: CircleAvatar(child: Icon(skill ? Icons.auto_awesome_outlined : AppIcons.plugin)),
-      title: Text(name),
+      title: Text(skill ? name : row['interface']?['displayName'] ?? name),
       subtitle: Text(
-        [origin, row['localVersion'] ?? row['version'], description].whereType<String>().join(' · '),
+        [
+          origin,
+          if (!skill) row['interface']?['category'],
+          row['localVersion'] ?? row['version'],
+          if (installed && row['enabled'] == false) l.pluginsOffValue,
+          description,
+        ].whereType<String>().join(' · '),
         maxLines: 3,
         overflow: TextOverflow.ellipsis,
       ),
@@ -525,11 +617,14 @@ class _CenterState extends ConsumerState<_Center> {
 
   Widget results(int tab) {
     final l = context.l10n;
-    final items = codexRows(
-      data,
-      tab,
-      query,
-    ).where((p) => tab == 2 || market == null || p['market'] == market).toList();
+    final items = codexRows(data, tab, query)
+        .where(
+          (p) =>
+              tab == 2 ||
+              ((market == null || p['market'] == market) &&
+                  (category == null || p['interface']?['category'] == category)),
+        )
+        .toList();
     return RefreshIndicator(
       onRefresh: () => load(refresh: true),
       child: ListView.builder(
@@ -552,6 +647,7 @@ class _CenterState extends ConsumerState<_Center> {
     final active = ref.watch(
       agentChatProvider.select((v) => v.backendId == 'codex' && v.session != null && v.cwd == cwd),
     );
+    final categories = codexRows(data, 0, '').map((p) => p['interface']?['category']).whereType<String>().toSet();
     final sources = (data['sources'] as List? ?? []).whereType<String>().toSet();
     return DefaultTabController(
       length: 4,
@@ -588,6 +684,8 @@ class _CenterState extends ConsumerState<_Center> {
               icon: const Icon(Icons.add),
               itemBuilder: (_) => [
                 for (final e in {
+                  'host': l.remoteSwitchHost,
+                  'settings': 'Codex · ${l.commonSettings}',
                   if (!sources.contains('openai-curated')) 'openai': 'Codex official · ${l.pluginsMarketTitle}',
                   'official': 'OpenAI · Skills',
                   'github': 'GitHub · Skills',
@@ -630,13 +728,26 @@ class _CenterState extends ConsumerState<_Center> {
                     onChanged: (v) => setState(() => query = v),
                     decoration: InputDecoration(
                       prefixIcon: const Icon(Icons.search),
-                      hintText: l.activityVerbSearch,
+                      hintText: [l.activityVerbSearch, ?market, ?category].join(' · '),
                       suffixIcon: PopupMenuButton<String>(
                         icon: const Icon(Icons.filter_list),
-                        onSelected: (v) => setState(() => market = v.isEmpty ? null : v),
+                        onSelected: (v) => setState(() {
+                          if (v.isEmpty) {
+                            market = null;
+                            category = null;
+                          } else if (v.startsWith('c:')) {
+                            category = category == v.substring(2) ? null : v.substring(2);
+                          } else {
+                            market = market == v.substring(2) ? null : v.substring(2);
+                          }
+                        }),
                         itemBuilder: (_) => [
                           PopupMenuItem(value: '', child: Text(l.pluginsMarketTitle)),
-                          for (final s in sources) PopupMenuItem(value: s, child: Text(s)),
+                          for (final s in sources)
+                            CheckedPopupMenuItem(value: 's:$s', checked: s == market, child: Text(s)),
+                          if (categories.isNotEmpty) const PopupMenuDivider(),
+                          for (final c in categories)
+                            CheckedPopupMenuItem(value: 'c:$c', checked: c == category, child: Text(c)),
                         ],
                       ),
                     ),
@@ -676,7 +787,12 @@ class _CenterState extends ConsumerState<_Center> {
                                     tooltip: l.commonDelete,
                                     onPressed: busy
                                         ? null
-                                        : () => change('removeSource', {'name': s}, l.commonDelete, s),
+                                        : () => change(
+                                            'removeSource',
+                                            {'name': s},
+                                            l.commonDelete,
+                                            "$s\n${l.commonInstalled} · ${codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', ')}",
+                                          ),
                                   ),
                                 ],
                               ),
@@ -687,7 +803,13 @@ class _CenterState extends ConsumerState<_Center> {
                             onTap: busy ? null : () => add('source'),
                           ),
                           if (active) const AgentInventoryCard(backendId: 'codex'),
-                          if (data['version'] != null) ListTile(title: Text(data['version'])),
+                          if (data['version'] != null)
+                            ListTile(
+                              title: Text(data['version']),
+                              subtitle: refreshed == null
+                                  ? null
+                                  : Text('${l.pluginsRefresh} · ${TimeOfDay.fromDateTime(refreshed!).format(context)}'),
+                            ),
                         ],
                       ),
                     ],

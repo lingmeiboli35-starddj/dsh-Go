@@ -30,12 +30,11 @@ const bad = () => new AgentError('bad-request', 'Invalid Codex extension operati
 const locks = new Map();
 const sessionKey = randomBytes(32);
 async function projectId(cwd, { exe, env }) {
-  if (!cwd) return null;
-  const root = await realpath(cwd);
-  const dir = await stat(root);
-  if (root === parse(root).root || !dir.isDirectory()) throw bad();
+  const root = cwd ? await realpath(cwd) : null;
+  const dir = root ? await stat(root) : null;
+  if (root && (root === parse(root).root || !dir.isDirectory())) throw bad();
   return createHmac('sha256', sessionKey)
-    .update(JSON.stringify([root, dir.dev, dir.ino, exe, env.CODEX_HOME, env.HOME]))
+    .update(JSON.stringify([root, dir?.dev, dir?.ino, exe, env.CODEX_HOME, env.HOME, env.USERPROFILE]))
     .digest('hex');
 }
 
@@ -110,12 +109,16 @@ async function run(input, context) {
   if (action === 'addSource') {
     if (
       typeof source !== 'string' ||
-      !(/^[\w.-]+\/[\w.-]+$/.test(source) || isAbsolute(source) || /^https:\/\/[\w.-]+\/[\w./-]+$/.test(source))
+      !(
+        /^[\w.-]+\/[\w.-]+$/.test(source) ||
+        isAbsolute(source) ||
+        /^https:\/\/[\w.-]+\/[\w./-]+$/.test(source)
+      )
     )
       throw bad();
   }
   const target = await projectId(cwd, context);
-  if (cwd && action !== 'list' && target !== input.target)
+  if (action !== 'list' && target !== input.target)
     throw new AgentError('codex-target-changed', 'Refresh the active project');
   if (action === 'githubSkills') return githubSkills(input);
   const cwds = cwd ? [cwd] : [];
@@ -140,7 +143,13 @@ async function run(input, context) {
           errors: catalog.marketplaceLoadErrors.map((e) => e.message),
         };
       const skill = skills.find((s) => s.path === input.path);
-      if (skill && action !== 'skill') return skillFile(input, skill, context.env);
+      if (skill && action !== 'skill')
+        return skillFile(
+          input,
+          skill,
+          context.env,
+          plugins.find((p) => p.id === skill.pluginId)?.localVersion,
+        );
       if (!skill || skill.scope === 'system' || typeof enabled !== 'boolean') throw bad();
       return rpc('skills/config/write', { path: skill.path, enabled });
     }

@@ -16,7 +16,19 @@ async function fixture(t) {
   const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: join(root, 'codex') };
   await mkdir(env.CODEX_HOME);
   const { extensions } = await import('../agent-host/lib/agents/codex-extensions.js');
-  return { root, call: (action, params = {}, exe = 'codex') => extensions({ action, ...params }, { exe, env }) };
+  let target;
+  return {
+    root,
+    call: async (action, params = {}, exe = 'codex') => {
+      const context = { exe, env };
+      if (!target && action !== 'list' && exe === 'codex' && process.env.TEST_CODEX && !params.target) {
+        target = (await extensions({ action: 'list' }, context)).target;
+      }
+      const result = await extensions({ action, target, ...params }, context);
+      if (action === 'list') target = result.target;
+      return result;
+    },
+  };
 }
 
 test('no arbitrary RPC or shell fallback', async (t) => {
@@ -35,7 +47,10 @@ test(
     await mkdir(join(market, '.agents/plugins'), { recursive: true });
     await mkdir(join(plugin, '.codex-plugin'), { recursive: true });
     await mkdir(join(plugin, 'skills/greet'), { recursive: true });
-    await writeFile(join(plugin, 'skills/greet/SKILL.md'), '---\nname: greet\ndescription: Say hello\n---\nHello');
+    await writeFile(
+      join(plugin, 'skills/greet/SKILL.md'),
+      '---\nname: greet\ndescription: Say hello\n---\nHello',
+    );
     await writeFile(
       join(plugin, '.codex-plugin/plugin.json'),
       JSON.stringify({ name: 'demo', version: '1.0.0', description: 'Demo' }),
@@ -81,11 +96,17 @@ test('imports reject traversal, credentials and collisions; project stays isolat
   const { importPackage } = await import('../agent-host/lib/agents/codex-import.js');
   const call = (action, input) => importPackage({ ...input, action }, { HOME: root });
   const files = { 'SKILL.md': '---\nname: local\ndescription: Example\n---\nDo it' };
-  await assert.rejects(call('importSkill', { files: { ...files, '../escape': 'x' } }), { code: 'bad-request' });
-  await assert.rejects(call('importSkill', { files: { ...files, '.env': 'token=x' } }), { code: 'bad-request' });
+  await assert.rejects(call('importSkill', { files: { ...files, '../escape': 'x' } }), {
+    code: 'bad-request',
+  });
+  await assert.rejects(call('importSkill', { files: { ...files, '.env': 'token=x' } }), {
+    code: 'bad-request',
+  });
   const result = await call('importSkill', { files, cwd: root, scope: 'project' });
   assert.equal(result.path, join(root, '.agents/skills/local/SKILL.md'));
-  await assert.rejects(call('importSkill', { files, cwd: root, scope: 'project' }), { code: 'codex-conflict' });
+  await assert.rejects(call('importSkill', { files, cwd: root, scope: 'project' }), {
+    code: 'codex-conflict',
+  });
 });
 
 test(
@@ -127,7 +148,12 @@ test('failed registration permits a clean retry without overwriting an existing 
 test('stale project handles cannot modify another project', async (t) => {
   const { call, root } = await fixture(t);
   await assert.rejects(
-    call('importSkill', { cwd: root, target: 'other', scope: 'project', files: { 'SKILL.md': 'name: wrong' } }),
+    call('importSkill', {
+      cwd: root,
+      target: 'other',
+      scope: 'project',
+      files: { 'SKILL.md': 'name: wrong' },
+    }),
     { code: 'codex-target-changed' },
   );
 });
@@ -146,7 +172,10 @@ test('public GitHub skills preview stays pinned to HEAD and rejects links', asyn
           { type: 'blob', mode: '100644', path: 'private/SKILL.md', size: 4 },
         ],
       };
-    assert.equal(url, 'https://raw.githubusercontent.com/openai/skills/' + sha + '/skills/.curated/demo/SKILL.md');
+    assert.equal(
+      url,
+      'https://raw.githubusercontent.com/openai/skills/' + sha + '/skills/.curated/demo/SKILL.md',
+    );
     return 'Demo';
   };
   const list = await githubSkills({ repo: 'openai/skills' }, get);
@@ -187,18 +216,65 @@ test('GitHub source cannot include credentials', async (t) => {
   );
 });
 
-test('local skill round trips with native discovery and removal', { skip: !process.env.TEST_CODEX }, async (t) => {
-  const { call } = await fixture(t);
-  const files = { 'SKILL.md': '---\nname: sample\ndescription: A sample\n---\nExample' };
-  const { path } = await call('importSkill', { scope: 'user', files });
-  assert.ok((await call('list')).skills.some((s) => s.path === path));
-  assert.equal((await call('readSkill', { path })).text, files['SKILL.md']);
-  await call('skill', { path, enabled: false });
-  assert.equal((await call('list')).skills.find((s) => s.path === path).enabled, false);
-  await call('skill', { path, enabled: true });
-  await call('deleteSkill', { path, confirmed: true });
-  assert.equal(
-    (await call('list')).skills.some((s) => s.path === path),
-    false,
-  );
+test(
+  'local skill round trips with native discovery and removal',
+  { skip: !process.env.TEST_CODEX },
+  async (t) => {
+    const { call } = await fixture(t);
+    const files = { 'SKILL.md': '---\nname: sample\ndescription: A sample\n---\nExample' };
+    const { path } = await call('importSkill', { scope: 'user', files });
+    assert.ok((await call('list')).skills.some((s) => s.path === path));
+    assert.equal((await call('readSkill', { path })).text, files['SKILL.md']);
+    await call('skill', { path, enabled: false });
+    assert.equal((await call('list')).skills.find((s) => s.path === path).enabled, false);
+    await call('skill', { path, enabled: true });
+    await call('deleteSkill', { path, confirmed: true });
+    assert.equal(
+      (await call('list')).skills.some((s) => s.path === path),
+      false,
+    );
+  },
+);
+
+test(
+  'user-level operations cannot replay a handle from a different host profile',
+  { skip: !process.env.TEST_CODEX },
+  async (t) => {
+    const first = await fixture(t);
+    const second = await fixture(t);
+    const a = await first.call('list');
+    const b = await second.call('list');
+    assert.ok(a.target && b.target && a.target !== b.target);
+    await assert.rejects(
+      second.call('importSkill', {
+        target: a.target,
+        scope: 'user',
+        files: { 'SKILL.md': '---\nname: stale\ndescription: Test\n---\nHi' },
+      }),
+      { code: 'codex-target-changed' },
+    );
+  },
+);
+
+test('copy preserves permitted skill files, licenses and origin, refuses links', async (t) => {
+  const { root } = await fixture(t);
+  const { skillFile } = await import('../agent-host/lib/agents/codex-import.js');
+  const { symlink } = await import('node:fs/promises');
+  const skill = { path: join(root, 'SKILL.md'), name: 'demo:hi', pluginId: 'demo@market', scope: 'user' };
+  await writeFile(skill.path, 'hello');
+  await mkdir(join(root, 'scripts'));
+  await writeFile(join(root, 'scripts', 'hello.py'), 'print(1)');
+  await writeFile(join(root, 'LICENSE'), 'test');
+  await writeFile(join(root, 'unrelated.txt'), 'outside');
+  const copy = () => skillFile({ action: 'readSkill', bundle: true }, skill, { HOME: root }, '1.0.0');
+  const { files } = await copy();
+  assert.equal(files['scripts/hello.py'], 'print(1)');
+  assert.equal(files.LICENSE, 'test');
+  assert.equal(files['unrelated.txt'], undefined);
+  const source = JSON.parse(files['.dsh-origin.json']);
+  assert.equal(source.version, '1.0.0');
+  assert.equal(source.plugin, 'demo@market');
+  assert.equal(source.sha256['SKILL.md'].length, 64);
+  await symlink(join(root, 'unrelated.txt'), join(root, 'scripts', 'link'));
+  await assert.rejects(copy(), { code: 'bad-request' });
 });

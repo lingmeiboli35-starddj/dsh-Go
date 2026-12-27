@@ -1,4 +1,5 @@
-import { mkdir, lstat, mkdtemp, rename, rm, writeFile, readFile, realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readdir, mkdir, lstat, mkdtemp, rename, rm, writeFile, readFile, realpath } from 'node:fs/promises';
 import { join, dirname, isAbsolute, relative } from 'node:path';
 import { AgentError } from './errors.js';
 
@@ -127,11 +128,57 @@ export async function importPackage(input, env, rpc) {
   }
 }
 
-export async function skillFile(input, skill, env) {
+// Copy only portable skill resources. A discovered SKILL.md may live in a
+// directory with unrelated project files, so never copy that directory wholesale.
+async function skillBundle(skill, version) {
+  const root = dirname(skill.path);
+  const files = Object.create(null);
+  const sha256 = Object.create(null);
+  let count = 0,
+    size = 0;
+  async function collect(dir, prefix = '') {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (
+        !prefix &&
+        !/^(?:SKILL\.md|LICENSE(?:\.[\w-]+)?|NOTICE(?:\.txt)?|scripts|references|assets|agents)$/i.test(
+          entry.name,
+        )
+      )
+        continue;
+      if (++count > 255) throw invalid();
+      const path = join(dir, entry.name);
+      const key = prefix + entry.name;
+      const stat = await lstat(path);
+      if (stat.isDirectory()) {
+        if (prefix || ['scripts', 'references', 'assets', 'agents'].includes(entry.name))
+          await collect(path, key + '/');
+        continue;
+      }
+      if (!stat.isFile() || stat.nlink > 1 || (size += stat.size) > 2 * 1024 * 1024) throw invalid();
+      const bytes = await readFile(path);
+      sha256[key] = createHash('sha256').update(bytes).digest('hex');
+      files[key] = /\.(?:png|jpg|jpeg|webp|gif|ico)$/i.test(key)
+        ? { base64: bytes.toString('base64') }
+        : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    }
+  }
+  await collect(root);
+  files['.dsh-origin.json'] = JSON.stringify(
+    { skill: skill.name, plugin: skill.pluginId, scope: skill.scope, version, sha256 },
+    null,
+    2,
+  );
+  checkedFiles(files);
+  return { files };
+}
+
+export async function skillFile(input, skill, env, version) {
   const path = skill.path;
   const home = env.HOME || env.USERPROFILE;
   if (!path || typeof path !== 'string' || !path.endsWith('SKILL.md') || !(await lstat(path)).isFile())
     throw invalid();
+  if (input.action === 'readSkill' && input.bundle === true) return skillBundle(skill, version);
+  if ((await lstat(path)).size > 2 * 1024 * 1024) throw invalid();
   const text = await readFile(path, 'utf8');
   if (secret.test(text)) throw invalid();
   if (input.action === 'readSkill') return { text };
