@@ -278,3 +278,26 @@ test('copy preserves permitted skill files, licenses and origin, refuses links',
   await symlink(join(root, 'unrelated.txt'), join(root, 'scripts', 'link'));
   await assert.rejects(copy(), { code: 'bad-request' });
 });
+
+test('official catalog uses pinned public metadata only and never grants an install', async () => {
+  const { officialCatalog } = await import('../agent-host/lib/agents/codex-github.js');
+  const sha = 'a'.repeat(40);
+  const get = async (url) => {
+    if (url === 'https://api.github.com/repos/openai/plugins/commits/HEAD') return { sha };
+    if (url.endsWith(sha + '/.agents/plugins/marketplace.json'))
+      return JSON.stringify({
+        name: 'openai-curated',
+        plugins: [{ name: 'docs', category: 'Tools', policy: { installation: 'AVAILABLE' } }],
+      });
+    assert.equal(
+      url,
+      'https://raw.githubusercontent.com/openai/plugins/' + sha + '/plugins/docs/.codex-plugin/plugin.json',
+    );
+    return JSON.stringify({ name: 'docs', description: 'Demo', interface: { displayName: 'Example' } });
+  };
+  const [p] = (await officialCatalog({}, get)).plugins;
+  assert.equal(p.installPolicy, 'NOT_AVAILABLE');
+  assert.equal(p.preview, true);
+  assert.equal((await officialCatalog({ name: p.name, revision: sha }, get)).description, 'Demo');
+  await assert.rejects(officialCatalog({ name: '../etc', revision: sha }, get), { code: 'bad-request' });
+});

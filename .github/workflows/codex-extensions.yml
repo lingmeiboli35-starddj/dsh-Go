@@ -51,7 +51,7 @@ jobs:
       - name: Build a side-by-side arm64 debug APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
-          if [ ! -d "$ANDROID_NDK_HOME" ]; then sdkmanager "ndk;28.2.13676358"; fi
+          if [ ! -d "$ANDROID_NDK_HOME" ]; then "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"; fi
           python3 -I runtime/tawcroot/build.py
           python3 -I runtime/root-pty/build.py
           cd app

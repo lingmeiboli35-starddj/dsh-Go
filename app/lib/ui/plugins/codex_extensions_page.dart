@@ -421,6 +421,94 @@ class _CenterState extends ConsumerState<_Center> {
     }
   }
 
+  Future<void> browseOfficial() async {
+    if (!current || busy) return;
+    final l = context.l10n;
+    final note = zh
+        ? '公开目录仅供浏览。登录 Codex 并刷新市场后，可安装当前账号获准使用的插件。'
+        : 'Public preview only. Sign in to Codex and refresh the marketplace to install eligible plugins.';
+    setState(() {
+      busy = true;
+      error = null;
+    });
+    try {
+      final listing = await call('officialCatalog');
+      if (!mounted || !current) return;
+      final plugins = (listing['plugins'] as List).whereType<RowData>().toList();
+      var filter = '';
+      final selected = await showDialog<RowData>(
+        context: context,
+        builder: (ctx) => Dialog(
+          child: SizedBox(
+            width: 600,
+            height: 620,
+            child: StatefulBuilder(
+              builder: (ctx, redraw) {
+                final shown = plugins
+                    .where((p) => "${p['name']} ${p['category']}".toLowerCase().contains(filter))
+                    .toList();
+                return Column(
+                  children: [
+                    ListTile(
+                      title: const Text('Codex official · GitHub'),
+                      subtitle: Text(note),
+                      trailing: CloseButton(onPressed: () => Navigator.pop(ctx)),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: TextField(
+                        decoration: InputDecoration(
+                          prefixIcon: const Icon(Icons.search),
+                          hintText: l.activityVerbSearch,
+                        ),
+                        onChanged: (v) => redraw(() => filter = v.trim().toLowerCase()),
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: shown.length,
+                        itemBuilder: (ctx, i) => ListTile(
+                          title: Text(shown[i]['name']),
+                          subtitle: Text(shown[i]['category'] ?? ''),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => Navigator.pop(ctx, shown[i]),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      if (selected == null || !current) return;
+      final meta = await call('officialCatalog', {'name': selected['name'], 'revision': listing['revision']});
+      if (!mounted || !current) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(meta['displayName'] ?? selected['name']),
+          content: SingleChildScrollView(
+            child: SelectableText(
+              [
+                meta['description'],
+                meta['developer'],
+                meta['version'],
+                selected['category'],
+                "github.com/openai/plugins · ${listing['revision']}",
+                note,
+              ].whereType<String>().join('\n\n'),
+            ),
+          ),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonDone))],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> add(String kind) async {
     final l = context.l10n;
     try {
@@ -447,12 +535,7 @@ class _CenterState extends ConsumerState<_Center> {
         return await load();
       }
       if (kind == 'openai') {
-        return await change(
-          'addSource',
-          {'source': 'openai/plugins'},
-          l.commonAdd,
-          'Codex official · https://github.com/openai/plugins',
-        );
+        return await browseOfficial();
       }
       if (kind == 'source') {
         final value = await codexText(context, 'GitHub · HTTPS · ${l.chatFolder}', initial: '');
@@ -761,7 +844,7 @@ class _CenterState extends ConsumerState<_Center> {
                         children: [
                           if (!sources.contains('openai-curated'))
                             ListTile(
-                              leading: const Icon(Icons.add_business_outlined),
+                              leading: const Icon(Icons.visibility_outlined),
                               title: const Text('Codex official'),
                               subtitle: const Text('github.com/openai/plugins'),
                               onTap: busy ? null : () => add('openai'),
@@ -772,30 +855,32 @@ class _CenterState extends ConsumerState<_Center> {
                               subtitle: Text(
                                 codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', '),
                               ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    icon: const Icon(Icons.sync),
-                                    tooltip: l.commonUpdate,
-                                    onPressed: busy
-                                        ? null
-                                        : () => change('refreshSource', {'name': s}, l.commonUpdate, s),
-                                  ),
-                                  IconButton(
-                                    icon: const Icon(Icons.remove_circle_outline),
-                                    tooltip: l.commonDelete,
-                                    onPressed: busy
-                                        ? null
-                                        : () => change(
-                                            'removeSource',
-                                            {'name': s},
-                                            l.commonDelete,
-                                            "$s\n${l.commonInstalled} · ${codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', ')}",
-                                          ),
-                                  ),
-                                ],
-                              ),
+                              trailing: s == 'openai-curated'
+                                  ? const Icon(Icons.verified_outlined)
+                                  : Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          icon: const Icon(Icons.sync),
+                                          tooltip: l.commonUpdate,
+                                          onPressed: busy
+                                              ? null
+                                              : () => change('refreshSource', {'name': s}, l.commonUpdate, s),
+                                        ),
+                                        IconButton(
+                                          icon: const Icon(Icons.remove_circle_outline),
+                                          tooltip: l.commonDelete,
+                                          onPressed: busy
+                                              ? null
+                                              : () => change(
+                                                  'removeSource',
+                                                  {'name': s},
+                                                  l.commonDelete,
+                                                  "$s\n${l.commonInstalled} · ${codexRows(data, 1, '').where((p) => p['market'] == s).map((p) => p['name']).join(', ')}",
+                                                ),
+                                        ),
+                                      ],
+                                    ),
                             ),
                           ListTile(
                             leading: const Icon(Icons.add),

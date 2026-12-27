@@ -1,6 +1,7 @@
 import { AgentError } from './errors.js';
 
-const invalid = () => new AgentError('bad-request', 'Use a public owner/repository and a supported skill folder');
+const invalid = () =>
+  new AgentError('bad-request', 'Use a public owner/repository and a supported skill folder');
 async function download(url) {
   const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20000) });
   if (!response.ok) throw new AgentError('github-unavailable', 'GitHub HTTP ' + response.status);
@@ -48,4 +49,40 @@ export async function githubSkills({ repo, folder, revision }, get = download) {
     );
   }
   return { files, revision: sha };
+}
+
+// Codex reserves openai-curated. Its public manifest can supply metadata,
+// never a marketplace registration or an authorization to install.
+export async function officialCatalog({ name, revision }, get = download) {
+  if (
+    name != null &&
+    (typeof name !== 'string' || !/^[\w-]+$/.test(name) || !/^[0-9a-f]{40}$/.test(revision))
+  )
+    throw invalid();
+  const sha = name ? revision : (await get('https://api.github.com/repos/openai/plugins/commits/HEAD')).sha;
+  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) throw invalid();
+  const base = 'https://raw.githubusercontent.com/openai/plugins/' + sha + '/';
+  if (name) {
+    const meta = JSON.parse(await get(base + 'plugins/' + name + '/.codex-plugin/plugin.json'));
+    if (meta.name !== name) throw invalid();
+    return {
+      description: meta.description,
+      displayName: meta.interface?.displayName,
+      version: meta.version,
+      developer: meta.interface?.developerName,
+    };
+  }
+  const manifest = JSON.parse(await get(base + '.agents/plugins/marketplace.json'));
+  if (manifest.name !== 'openai-curated' || !Array.isArray(manifest.plugins)) throw invalid();
+  return {
+    revision: sha,
+    plugins: manifest.plugins
+      .filter((p) => typeof p.name === 'string' && /^[\w-]+$/.test(p.name))
+      .map((p) => ({
+        name: p.name,
+        category: p.category,
+        preview: true,
+        installPolicy: 'NOT_AVAILABLE',
+      })),
+  };
 }

@@ -6,11 +6,12 @@ import { createInterface } from 'node:readline';
 import { isAbsolute } from 'node:path';
 import { AgentError } from './errors.js';
 
-import { githubSkills } from './codex-github.js';
+import { githubSkills, officialCatalog } from './codex-github.js';
 import { importPackage, skillFile } from './codex-import.js';
 
 const actions = new Set([
   'githubSkills',
+  'officialCatalog',
   'update',
   'importSkill',
   'compose',
@@ -121,6 +122,7 @@ async function run(input, context) {
   if (action !== 'list' && target !== input.target)
     throw new AgentError('codex-target-changed', 'Refresh the active project');
   if (action === 'githubSkills') return githubSkills(input);
+  if (action === 'officialCatalog') return officialCatalog(input);
   const cwds = cwd ? [cwd] : [];
   return withServer(context, async (rpc, info) => {
     if (action === 'importSkill' || action === 'compose') return importPackage(input, context.env, rpc);
