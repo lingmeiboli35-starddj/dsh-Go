@@ -2,6 +2,13 @@ name: Codex extensions preview
 on:
   push:
     branches: [feat/codex-extensions]
+    paths:
+      - 'app/lib/**'
+      - '!app/lib/dev/**'
+      - 'app/android/**'
+      - 'app/pubspec.*'
+      - 'packages/dsh_client/lib/**'
+      - 'runtime/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -40,7 +47,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/codex" --ignore-scripts @openai/codex@0.177.4
           TEST_CODEX=1 PATH="$RUNNER_TEMP/codex/node_modules/.bin:$PATH" node --test runtime/tests/codex-extensions.test.mjs
           (cd packages/dsh_client && export PUB_HOSTED_URL=https://pub.flutter-io.cn && dart pub get --enforce-lockfile && dart test test/agent_backend_ops_test.dart)
-          (cd app && flutter pub get --enforce-lockfile && flutter test test/plugins/codex_extensions_test.dart test/plugins/plugins_screen_test.dart)
+          (cd app && flutter pub get --enforce-lockfile && flutter test test/plugins/codex_extensions_test.dart test/plugins/codex_latency_test.dart test/plugins/plugins_screen_test.dart)
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: runtime/.cache
@@ -81,55 +88,3 @@ jobs:
             app/build/app/outputs/flutter-apk/app-arm64-release.apk
             app/build/app/outputs/flutter-apk/SHA256SUMS
           if-no-files-found: error
-
-  emulator:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
-    env:
-      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.vfs.watch=false
-      DSH_MAVEN_MIRRORS: '0'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: '24.22.3'
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
-        with:
-          flutter-version: '3.47.7'
-          channel: stable
-          cache: true
-
-      - name: Build x86_64 runtime with the same Codex bridge
-        run: |
-          bash runtime/build-runtime.sh x86_64
-          python3 -I tooling/check_runtime_bundle.py x64
-          python3 -c 'import shutil; shutil.rmtree("runtime/.work/x86_64")'
-          cd app
-          flutter pub get --enforce-lockfile
-          flutter build apk --debug --no-pub --flavor x64 --target-platform android-x64 -t lib/dev/codex_probe_main.dart
-      - name: Run a fresh Android emulator and exercise the embedded engine
-        run: |
-          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
-          image="system-images;android-34;google_apis;x86_64"
-          "$sdk/sdkmanager" --install "emulator" "$image"
-          echo no | "$sdk/avdmanager" create avd -n dsh -k "$image" --device pixel_6
-          sudo setfacl -m "u:$USER:rw" /dev/kvm
-          "$ANDROID_HOME/emulator/emulator" -avd dsh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 3072 -partition-size 6144 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          trap 'adb emu kill || true' EXIT
-          timeout 240 bash -c 'adb wait-for-device; until adb shell getprop sys.boot_completed | grep -q 1; do sleep 3; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
-          adb install -g app/build/app/outputs/flutter-apk/app-x64-debug.apk
-          adb shell am start -W -n io.github.ccch1mneyyy.dsh_app/.MainActivity
-          for i in $(seq 1 210); do
-            adb logcat -d -s flutter:I | grep -F '[codex-check]' > "$RUNNER_TEMP/probe" || true
-            if grep -q ' PASS' "$RUNNER_TEMP/probe"; then cat "$RUNNER_TEMP/probe"; exit 0; fi
-            if grep -q ' FAIL' "$RUNNER_TEMP/probe"; then break; fi
-            sleep 5
-          done
-          cat "$RUNNER_TEMP/probe"
-          exit 1

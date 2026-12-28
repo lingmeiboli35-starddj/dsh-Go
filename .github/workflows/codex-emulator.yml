@@ -1,0 +1,89 @@
+name: Codex Android emulator
+on:
+  push:
+    branches: [feat/codex-extensions]
+    paths:
+      - '.github/workflows/codex-emulator.yml'
+      - 'app/lib/dev/codex_probe_main.dart'
+      - 'runtime/bridge/dsh-go-bridge/lib/agents/codex-*.js'
+      - 'packages/dsh_client/lib/src/agent_backends*.dart'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.vfs.watch=false
+      DSH_MAVEN_MIRRORS: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.22.3'
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - name: Locate the disposable test APK for this engine and probe
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: probe
+        with:
+          path: app/build/app/outputs/flutter-apk/app-x64-debug.apk
+          key: android-codex-probe-v1-${{ hashFiles('runtime/bridge/**', 'runtime/build-runtime.sh', 'runtime/locks/**', 'app/android/**', 'app/lib/**', 'app/pubspec.*', 'packages/dsh_client/lib/**') }}
+      - name: Build x86_64 runtime with the same Codex bridge
+        if: steps.probe.outputs.cache-hit != 'true'
+        run: |
+          bash runtime/build-runtime.sh x86_64
+          python3 -I tooling/check_runtime_bundle.py x64
+          python3 -c 'import shutil; shutil.rmtree("runtime/.work/x86_64")'
+          cd app
+          flutter pub get --enforce-lockfile
+          flutter build apk --debug --no-pub --flavor x64 --target-platform android-x64 -t lib/dev/codex_probe_main.dart
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.probe.outputs.cache-hit != 'true'
+        with:
+          path: app/build/app/outputs/flutter-apk/app-x64-debug.apk
+          key: ${{ steps.probe.outputs.cache-primary-key }}
+      - name: Run a fresh Android emulator and exercise the embedded engine
+        run: |
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image="system-images;android-34;google_apis;x86_64"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          "$sdk/sdkmanager" --install "platform-tools" "emulator" "$image"
+          adb version
+          echo no | "$sdk/avdmanager" create avd -n dsh -k "$image" --device pixel_6 -p "$ANDROID_AVD_HOME/dsh.avd"
+          test -s "$ANDROID_AVD_HOME/dsh.avd/config.ini"
+          if [ ! -s "$ANDROID_AVD_HOME/dsh.ini" ]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/dsh.avd\ntarget=android-34\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/dsh.ini"
+          fi
+          emulator -list-avds | grep -Fx dsh
+          sudo setfacl -m "u:$USER:rw" /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -avd dsh -no-snapshot -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -cores 2 -memory 3072 -partition-size 6144 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill || true' EXIT
+          timeout 240 bash -c 'adb wait-for-device; until adb shell getprop sys.boot_completed | grep -q 1; do sleep 3; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
+          adb shell input keyevent 82
+          adb install -g app/build/app/outputs/flutter-apk/app-x64-debug.apk
+          adb shell am start -W -n io.github.ccch1mneyyy.dsh_app/.MainActivity
+          for i in $(seq 1 210); do
+            adb logcat -d -s flutter:I | grep -F '[codex-check]' > "$RUNNER_TEMP/probe" || true
+            if grep -q ' PASS' "$RUNNER_TEMP/probe"; then cat "$RUNNER_TEMP/probe"; exit 0; fi
+            if grep -q ' FAIL' "$RUNNER_TEMP/probe"; then break; fi
+            sleep 5
+          done
+          cat "$RUNNER_TEMP/probe"
+          adb logcat -d -s AndroidRuntime:E | grep -E 'FATAL EXCEPTION|Caused by|Exception:' | head -15 || true
+          exit 1
