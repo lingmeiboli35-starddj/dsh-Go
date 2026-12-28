@@ -81,6 +81,15 @@ void main() {
       expect(calls.length, 5);
       await tester.pump(const Duration(seconds: 19));
       await tester.pump();
+      await tab(0);
+      expect(find.textContaining('原生清单未刷新'), findsNothing);
+      expect(find.text('tools'), findsWidgets);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.widget<RefreshIndicator>(find.byType(RefreshIndicator).first).onRefresh();
+      expect(calls.length, 5);
+      await tab(2);
+      await tester.pump(const Duration(seconds: 70));
+      await tester.pump();
       expect(find.text('entry-0'), findsWidgets);
       await tab(0);
       expect(find.textContaining('原生清单未刷新'), findsOneWidget);
@@ -88,6 +97,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('restored'), findsWidgets);
+      expect(find.text('tools'), findsWidgets);
       slow.complete();
       await tester.pump();
       expect(find.text('restored'), findsWidgets);

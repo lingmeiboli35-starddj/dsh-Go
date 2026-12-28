@@ -27,10 +27,10 @@ val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
 val runBuild = providers.environmentVariable("DSH_RUN_BUILD").orNull == "1"
 check(!(sideBuild && runBuild)) { "DSH_SIDE_BUILD and DSH_RUN_BUILD cannot both be 1" }
 // Preview runners use ephemeral signing keys. Keep the optimized build
-// installable alongside the previous .test APK without removing user data.
+// installable alongside the previous .codex APK without removing user data.
 val codexPreview = sideBuild && providers.environmentVariable("DSH_CODEX_PREVIEW").orNull == "1"
 val variantSuffix = when {
-    codexPreview -> ".codex"
+    codexPreview -> ".codexmarket"
     runBuild -> ".run"
     sideBuild -> ".test"
     else -> ""
@@ -127,7 +127,7 @@ android {
         if (variantSuffix.isNotEmpty()) applicationIdSuffix = variantSuffix
         manifestPlaceholders["appLabel"] = when {
             runBuild -> "DSH Run"
-            codexPreview -> "DSH Go Codex"
+            codexPreview -> "DSH Go Codex 市场"
             sideBuild -> "DSH Go 测试"
             else -> "DSH Go"
         }

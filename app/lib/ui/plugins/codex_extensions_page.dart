@@ -19,6 +19,8 @@ import 'codex_public_index.dart';
 
 typedef RowData = Map<String, dynamic>;
 
+bool _official(Object? name) => name == 'openai-curated' || name == 'openai-curated-remote';
+
 List<RowData> codexRows(RowData data, int tab, String query) {
   final list =
       (data[tab == 2
@@ -53,11 +55,18 @@ List<RowData> codexRows(RowData data, int tab, String query) {
 // from the local RPC even when a remote marketplace omits a cached plugin.
 RowData mergeCodexSections(RowData pages) {
   final snapshot = pages['snapshot'] as RowData?;
-  final market = (pages['market'] ?? pages['localMarket']) as RowData?;
+  final localMarket = pages['localMarket'] as RowData?;
+  final market = pages['market'] as RowData? ?? localMarket;
   final installed = pages['installed'] as RowData?;
   final skills = pages['skills'] as RowData?;
-  final rows = (market?['plugins'] as List? ?? []).whereType<RowData>();
-  final byId = {for (final p in rows) p['id']: p};
+  // The signed-in global list omits the on-device curated marketplace.
+  // Keep both, collapsing only identical plugin IDs, regardless of reply order.
+  final catalogs = [if (localMarket != null && localMarket != market) localMarket, if (market != null) market];
+  final byId = {
+    for (final page in catalogs)
+      for (final p in (page['plugins'] as List? ?? []).whereType<RowData>()) p['id']: p,
+  };
+  final rows = byId.values;
   final local = <dynamic, RowData>{
     for (final p in rows)
       if (p['installed'] == true) p['id']: p,
@@ -68,7 +77,7 @@ RowData mergeCodexSections(RowData pages) {
     local[p['id']] = {...?matched, ...p, if (matched?['version'] != null) 'version': matched!['version']};
   }
   final catalog = <RowData>[for (final row in rows) local[row['id']] ?? row];
-  if (!catalog.any((p) => p['market'] == 'openai-curated')) {
+  if (!catalog.any((p) => _official(p['market']))) {
     catalog.addAll([
       for (final e in codexPublicIndex.entries)
         if (!local.containsKey('${e.key}@openai-curated'))
@@ -86,8 +95,10 @@ RowData mergeCodexSections(RowData pages) {
     'plugins': catalog,
     'installedRows': local.values.toList(),
     'skills': (skills ?? snapshot)?['skills'] ?? const [],
-    'sources': market?['sources'] ?? installed?['sources'] ?? const [],
-    'errors': market?['errors'] ?? const [],
+    'sources': catalogs.isEmpty
+        ? (installed?['sources'] ?? const [])
+        : <String>{for (final page in catalogs) ...(page['sources'] as List? ?? []).whereType<String>()}.toList(),
+    'errors': {for (final page in catalogs) ...(page['errors'] as List? ?? []).whereType<String>()}.toList(),
   };
 }
 
@@ -259,7 +270,7 @@ class _CenterState extends ConsumerState<_Center> {
 
   String reason(Object e) => agentOpUnsupported(e) ? context.l10n.agentSettingsUpdateHint : e.toString();
   Future<void> load({bool refresh = false}) async {
-    if (busy || !current) return;
+    if (busy || !current || (refresh && loading.isNotEmpty)) return;
     final request = ++generation;
     bool valid() => current && request == generation;
     setState(() {
@@ -267,15 +278,21 @@ class _CenterState extends ConsumerState<_Center> {
       failures.clear();
       loading
         ..clear()
-        ..addAll(['skills', 'installed', 'market']);
+        ..addAll(['skills', 'installed', 'localMarket', 'market']);
     });
     bool legacy = false;
     Future<void> fetch(String section) async {
       try {
-        final value = await call('list', {
-          'section': section,
-          'refresh': refresh,
-        }).timeout(Duration(seconds: section == 'snapshot' ? 4 : 18));
+        final value = await call('list', {'section': section, 'refresh': refresh}).timeout(
+          Duration(
+            seconds: switch (section) {
+              'snapshot' => 4,
+              // Allow for server startup, the 68s global RPC and transport within the 90s channel deadline.
+              'market' => 86,
+              _ => 18,
+            },
+          ),
+        );
         if (!valid()) return;
         setState(() {
           if (value['section'] == null) {
@@ -290,21 +307,25 @@ class _CenterState extends ConsumerState<_Center> {
               pages.clear();
             }
             pages[section] = value;
-            if (section == 'market') {
-              if (!(value['sources'] as List? ?? []).contains(market)) market = null;
-            }
           }
           if (section != 'snapshot') refreshed = DateTime.now();
           indexRows();
-          if (!categories.contains(category)) category = null;
           loading.remove(section);
+          if (!loading.contains('market') && !loading.contains('localMarket')) {
+            if (!(data['sources'] as List? ?? []).contains(market)) market = null;
+            if (!categories.contains(category)) category = null;
+          }
         });
       } catch (e) {
         if (!valid()) return;
         setState(() {
           loading.remove(section);
           if (section != 'snapshot') {
-            failures[section] = reason(e);
+            final timeout =
+                e is TimeoutException || (e is DshRemoteException && e.code == 'agent-backends/codex-timeout');
+            failures[section] = section == 'market' && timeout
+                ? (zh ? '在线市场响应超时，可检查网络后重试' : 'Online catalog timed out. Check your connection and retry.')
+                : reason(e);
             if (e is DshRemoteException && e.code == 'agent-backends/codex-missing') {
               ref.read(agentBackendsScanProvider.notifier).ensureActivated();
             }
@@ -650,7 +671,12 @@ class _CenterState extends ConsumerState<_Center> {
       }
       if (kind == 'settings') {
         await Navigator.push(context, AgentSettingsPage.route('codex'));
-        if (current) await load();
+        if (current) {
+          // Codex sign-in may have changed while settings were open.
+          pages.clear();
+          indexRows();
+          await load();
+        }
         return;
       }
       if (kind == 'project') {
@@ -861,7 +887,10 @@ class _CenterState extends ConsumerState<_Center> {
     final section = ['market', 'installed', 'skills'][tab];
     final failed = failures[section];
     return RefreshIndicator(
-      onRefresh: () => load(refresh: true),
+      onRefresh: () async {
+        // The pull indicator should not cover results throughout a slow network read.
+        unawaited(load(refresh: true));
+      },
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
         itemCount: (items.isEmpty ? 1 : items.length) + (failed == null ? 0 : 1),
@@ -923,8 +952,8 @@ class _CenterState extends ConsumerState<_Center> {
                 onPressed: busy ? null : () => updates(candidates),
               ),
             IconButton(
-              icon: const Icon(Icons.refresh),
-              tooltip: l.pluginsRefresh,
+              icon: Icon(loading.contains('market') ? Icons.cloud_download_outlined : Icons.refresh),
+              tooltip: loading.contains('market') ? (zh ? '正在加载在线市场' : 'Loading online catalog') : l.pluginsRefresh,
               onPressed: busy || loading.isNotEmpty ? null : () => load(refresh: true),
             ),
             PopupMenuButton<String>(
@@ -935,7 +964,7 @@ class _CenterState extends ConsumerState<_Center> {
                 for (final e in {
                   'host': l.remoteSwitchHost,
                   'settings': 'Codex · ${l.commonSettings}',
-                  if (!sources.contains('openai-curated')) 'openai': 'Codex official · ${l.pluginsMarketTitle}',
+                  if (!sources.any(_official)) 'openai': 'Codex official · ${l.pluginsMarketTitle}',
                   'official': 'OpenAI · Skills',
                   'github': 'GitHub · Skills',
                   'source': 'GitHub · ${l.pluginsSource}',
@@ -962,7 +991,7 @@ class _CenterState extends ConsumerState<_Center> {
             constraints: const BoxConstraints(maxWidth: 860),
             child: Column(
               children: [
-                if (busy || loading.isNotEmpty) const LinearProgressIndicator(),
+                if (busy || loading.any((key) => key != 'market')) const LinearProgressIndicator(),
                 if (progress != null) Text(progress!),
                 if (error != null)
                   ListTile(
@@ -1013,7 +1042,7 @@ class _CenterState extends ConsumerState<_Center> {
                       for (int i = 0; i < 3; i++) results(i),
                       ListView(
                         children: [
-                          if (!sources.contains('openai-curated'))
+                          if (!sources.any(_official))
                             ListTile(
                               leading: const Icon(Icons.visibility_outlined),
                               title: const Text('Codex official'),
@@ -1024,7 +1053,7 @@ class _CenterState extends ConsumerState<_Center> {
                             ListTile(
                               title: Text(s),
                               subtitle: Text((installedNames[s] ?? []).join(', ')),
-                              trailing: s == 'openai-curated'
+                              trailing: _official(s)
                                   ? const Icon(Icons.verified_outlined)
                                   : Row(
                                       mainAxisSize: MainAxisSize.min,

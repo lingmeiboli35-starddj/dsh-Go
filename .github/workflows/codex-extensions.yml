@@ -77,7 +77,7 @@ jobs:
           tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$tools" verify app-arm64-release.apk
           "$(dirname "$tools")/aapt2" dump badging app-arm64-release.apk > "$RUNNER_TEMP/badging"
-          grep -F "package: name='io.github.ccch1mneyyy.dsh_app.codex'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='io.github.ccch1mneyyy.dsh_app.codexmarket'" "$RUNNER_TEMP/badging"
           unzip -l app-arm64-release.apk | grep -F "lib/arm64-v8a/libapp.so"
           sha256sum app-arm64-release.apk | tee SHA256SUMS
           sha256sum --check SHA256SUMS

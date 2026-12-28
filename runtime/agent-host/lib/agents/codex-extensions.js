@@ -1,6 +1,6 @@
 import { realpath, stat } from 'node:fs/promises';
 import { createHmac, randomBytes } from 'node:crypto';
-import { parse } from 'node:path';
+import { join, parse } from 'node:path';
 import { localSnapshot } from './codex-snapshot.js';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -41,7 +41,7 @@ async function projectId(cwd, { exe, env }) {
 }
 
 // A short-lived stdio session. Listing RPCs share one startup, writes get their own session.
-async function withServer({ exe, env }, fn, deadline = 75000) {
+async function withServer({ exe, env }, fn, { listing = false } = {}) {
   if (!exe) throw new AgentError('codex-missing', 'Codex executable not found');
   // Avoid opening the bridge installation tree as a workspace on phones.
   // The project is sent explicitly in cwds. Bound Rust worker fan-out under PRoot.
@@ -92,17 +92,34 @@ async function withServer({ exe, env }, fn, deadline = 75000) {
   });
   function rpc(method, params) {
     if (failed) return Promise.reject(failed);
+    const requestId = ++id;
+    // The default list also waits on the account's installed plugins (up to
+    // 60s in Codex). Keep local reads and startup on their own short budget.
+    const online = method === 'plugin/list' && !params.marketplaceKinds;
+    const budget = online ? 68000 : 15000;
+    let timeout;
     return new Promise((resolve, reject) => {
-      pending.set(++id, { resolve, reject, method });
-      child.stdin.write(JSON.stringify({ method, params, id }) + '\n');
-    });
+      pending.set(requestId, { resolve, reject, method });
+      if (listing)
+        timeout = setTimeout(() => {
+          pending.delete(requestId);
+          reject(new AgentError('codex-timeout', 'Codex · ' + method + ' · ' + budget / 1000 + ' s'));
+        }, budget);
+      child.stdin.write(JSON.stringify({ method, params, id: requestId }) + '\n');
+    }).finally(() => clearTimeout(timeout));
   }
-  const timer = setTimeout(() => {
-    const methods = [...new Set([...pending.values()].map((task) => task.method))].join(', ');
-    stop(
-      new AgentError('codex-timeout', 'Codex · ' + (methods || 'startup') + ' · ' + deadline / 1000 + ' s'),
-    );
-  }, deadline);
+  const deadline = 75000;
+  const timer = listing
+    ? undefined
+    : setTimeout(() => {
+        const methods = [...new Set([...pending.values()].map((task) => task.method))].join(', ');
+        stop(
+          new AgentError(
+            'codex-timeout',
+            'Codex · ' + (methods || 'startup') + ' · ' + deadline / 1000 + ' s',
+          ),
+        );
+      }, deadline);
   try {
     const info = await rpc('initialize', { clientInfo: { name: 'dsh-go', version: '1' } });
     child.stdin.write('{"method":"initialized"}\n');
@@ -182,11 +199,17 @@ async function readSection(input, context, target, cwds) {
   const { section, refresh } = input;
   if (section === 'snapshot') return { target, section, ...(await localSnapshot(context.env, input.cwd)) };
   if (!['skills', 'installed', 'localMarket', 'market'].includes(section)) throw bad();
+  // A login can change while the previous catalog is still in flight.
+  // Compare only file metadata, never load the credentials into the bridge.
+  const { CODEX_HOME, HOME, USERPROFILE } = context.env;
+  const home = CODEX_HOME || ((HOME || USERPROFILE) && join(HOME || USERPROFILE, '.codex'));
+  const auth = home && (await stat(join(home, 'auth.json')).catch(() => null));
+  const login = auth && [auth.ino, auth.ctimeMs, auth.mtimeMs].join(':');
   let pool = readers.get(target);
-  if (!pool) {
+  if (!pool || pool.login !== login) {
     const ready = Promise.withResolvers(),
       done = Promise.withResolvers();
-    pool = { ready: ready.promise, done, requests: new Map(), active: 0 };
+    pool = { login, ready: ready.promise, done, requests: new Map(), active: 0 };
     readers.set(target, pool);
     const instance = pool;
     withServer(
@@ -195,7 +218,7 @@ async function readSection(input, context, target, cwds) {
         ready.resolve({ rpc, info });
         return done.promise;
       },
-      15000,
+      { listing: true },
     )
       .catch((error) => ready.reject(error))
       .finally(() => {
@@ -206,7 +229,7 @@ async function readSection(input, context, target, cwds) {
   pool.active++;
   try {
     const { rpc, info } = await pool.ready;
-    const key = section + (refresh ? '!' : '');
+    const key = section === 'market' ? section : section + (refresh ? '!' : '');
     if (!pool.requests.has(key)) {
       const get = async () => {
         const header = { section, target, version: info.userAgent?.split(' ')[0] };
@@ -226,7 +249,12 @@ async function readSection(input, context, target, cwds) {
         const result = catalogResult(catalog);
         return { ...header, ...result, plugins: result.plugins.map(summary) };
       };
-      pool.requests.set(key, get());
+      // Coalesce only in-flight calls. A completed request must not hide
+      // a new login or an explicit retry while another section is pending.
+      pool.requests.set(
+        key,
+        get().finally(() => pool.requests.delete(key)),
+      );
     }
     return await pool.requests.get(key);
   } finally {

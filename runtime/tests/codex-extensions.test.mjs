@@ -346,6 +346,49 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.equal(installed.plugins[0].name, 'ok');
     assert.equal(finished, false);
     assert.equal(await readFile(join(root, 'launches'), 'utf8'), '1');
+    await writeFile(join(env.CODEX_HOME, 'auth.json'), '{}');
+    await request('skills');
+    assert.equal(await readFile(join(root, 'launches'), 'utf8'), '11');
     await market;
+  },
+);
+
+test(
+  'slow signed-in global catalog survives the old 15s cutoff and coalesces refreshes',
+  {
+    skip: process.platform === 'win32',
+    timeout: 27000,
+  },
+  async (t) => {
+    const { root } = await fixture(t);
+    const { extensions } = await import('../agent-host/lib/agents/codex-extensions.js');
+    const { readFile } = await import('node:fs/promises');
+    const exe = join(root, 'global-catalog');
+    const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: join(root, 'codex') };
+    await writeFile(
+      exe,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+ const {method,id,params}=JSON.parse(line);
+ if (!id) return;
+ const send=result=>console.log(JSON.stringify({id,result}));
+ if(method==='initialize')send({userAgent:'codex/0.177.4'});
+ if(method==='account/read')send({account:{type:'chatgpt'}});
+ if(method==='plugin/list') {
+   if(params.marketplaceKinds) return send({marketplaces:[]});
+   fs.appendFileSync(process.env.HOME+'/global','1');
+   const name='openai-curated-remote';
+   setTimeout(()=>send({marketplaces:[{name,plugins:[{id:'extra@'+name,name:'extra',availability:'AVAILABLE'}]}]}),16000);
+ }
+});`,
+      { mode: 0o700 },
+    );
+    const list = (refresh) => extensions({ action: 'list', section: 'market', refresh }, { exe, env });
+    const [first, second] = await Promise.all([list(false), list(true)]);
+    assert.equal(first.plugins[0].id, 'extra@openai-curated-remote');
+    assert.equal(first.plugins[0].localMarket, false);
+    assert.deepEqual(first, second);
+    assert.equal(await readFile(join(root, 'global'), 'utf8'), '1');
   },
 );
