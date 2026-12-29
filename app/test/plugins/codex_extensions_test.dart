@@ -4,6 +4,20 @@ import 'package:dsh_app/ui/plugins/codex_editor.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('search combines words from different fields without indexing missing values', () {
+    final data = {
+      'plugins': [
+        {
+          'name': 'Board',
+          'market': 'demo',
+          'interface': {'category': 'Planning'},
+        },
+        {'name': 'Other', 'market': 'demo'},
+      ],
+    };
+    expect(codexRows(data, 0, '  PLANNING  board ').single['name'], 'Board');
+    expect(codexRows(data, 0, 'null'), isEmpty);
+  });
   test('local installation and skills remain visible during marketplace failure', () {
     final pages = <String, dynamic>{
       'snapshot': {

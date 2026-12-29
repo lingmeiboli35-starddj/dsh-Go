@@ -15,41 +15,13 @@ import '../remote/host_switcher.dart';
 import '../remote/remote_screen.dart';
 import '../theme/app_icons.dart';
 import 'codex_editor.dart';
+import 'codex_filter.dart';
+import 'codex_online_search.dart';
 import 'codex_public_index.dart';
 
-typedef RowData = Map<String, dynamic>;
+export 'codex_filter.dart' show RowData, codexRows;
 
 bool _official(Object? name) => name == 'openai-curated' || name == 'openai-curated-remote';
-
-List<RowData> codexRows(RowData data, int tab, String query) {
-  final list =
-      (data[tab == 2
-                      ? 'skills'
-                      : tab == 1 && data.containsKey('installedRows')
-                      ? 'installedRows'
-                      : 'plugins']
-                  as List? ??
-              const [])
-          .whereType<RowData>();
-  final search = query.trim().toLowerCase();
-  return list
-      .where(
-        (p) =>
-            (tab != 1 || p['installed'] == true) &&
-            (search.isEmpty ||
-                [
-                  p['name'],
-                  p['market'],
-                  p['description'],
-                  p['pluginId'],
-                  p['keywords'],
-                  p['interface']?['displayName'],
-                  p['interface']?['shortDescription'],
-                  p['interface']?['category'],
-                ].join(' ').toLowerCase().contains(search)),
-      )
-      .toList();
-}
 
 // A delayed result may only replace its own section. Installed state comes
 // from the local RPC even when a remote marketplace omits a cached plugin.
@@ -231,13 +203,10 @@ class _CenterState extends ConsumerState<_Center> {
   int generation = 0;
   final loading = <String>{};
   final failures = <String, String>{};
-  Timer? debounce;
   final installedNames = <String, List<String>>{};
-  Set<String> categories = {};
   List<RowData> candidates = [];
   void indexRows() {
     data = mergeCodexSections(pages);
-    categories = codexRows(data, 0, '').map((p) => p['interface']?['category']).whereType<String>().toSet();
     candidates = codexUpdateCandidates(data);
     installedNames.clear();
     for (final p in codexRows(data, 1, '')) {
@@ -247,8 +216,6 @@ class _CenterState extends ConsumerState<_Center> {
 
   bool busy = false, onlineSearching = false;
   String? error, progress;
-  String query = '';
-  String? market, category;
   DateTime? refreshed;
   bool get zh => context.l10n.localeName.startsWith('zh');
   @override
@@ -259,7 +226,6 @@ class _CenterState extends ConsumerState<_Center> {
 
   @override
   void dispose() {
-    debounce?.cancel();
     unawaited(channel.dispose());
     super.dispose();
   }
@@ -271,11 +237,21 @@ class _CenterState extends ConsumerState<_Center> {
   }
 
   String reason(Object e) => agentOpUnsupported(e) ? context.l10n.agentSettingsUpdateHint : e.toString();
-  Future<void> load({bool refresh = false}) async {
-    if (busy || !current || (refresh && loading.isNotEmpty)) return;
-    final request = ++generation;
+  bool isTimeout(Object e) =>
+      e is TimeoutException || (e is DshRemoteException && e.code == 'agent-backends/codex-timeout');
+
+  Future<void> load({bool refresh = false, String? only}) async {
+    if (busy || !current) return;
+    if (only == null ? refresh && loading.isNotEmpty : !failures.containsKey(only)) return;
+    // A single retry belongs to the existing refresh. Keep pending siblings valid.
+    final request = only == null ? ++generation : generation;
     bool valid() => current && request == generation;
     setState(() {
+      if (only != null) {
+        failures.remove(only);
+        loading.add(only);
+        return;
+      }
       error = null;
       failures.clear();
       loading
@@ -313,20 +289,16 @@ class _CenterState extends ConsumerState<_Center> {
           if (section != 'snapshot') refreshed = DateTime.now();
           indexRows();
           loading.remove(section);
-          if (!loading.contains('market') && !loading.contains('localMarket')) {
-            if (!(data['sources'] as List? ?? []).contains(market)) market = null;
-            if (!categories.contains(category)) category = null;
-          }
         });
       } catch (e) {
         if (!valid()) return;
         setState(() {
           loading.remove(section);
           if (section != 'snapshot') {
-            final timeout =
-                e is TimeoutException || (e is DshRemoteException && e.code == 'agent-backends/codex-timeout');
-            failures[section] = section == 'market' && timeout
-                ? (zh ? '在线市场响应超时，可检查网络后重试' : 'Online catalog timed out. Check your connection and retry.')
+            failures[section] = isTimeout(e)
+                ? section == 'market'
+                      ? (zh ? '在线市场响应超时，可检查网络后重试' : 'Online catalog timed out. Check your connection and retry.')
+                      : (zh ? '本地读取超时，可单独重试' : 'Local query timed out. Retry this section.')
                 : reason(e);
             if (e is DshRemoteException && e.code == 'agent-backends/codex-missing') {
               ref.read(agentBackendsScanProvider.notifier).ensureActivated();
@@ -336,6 +308,7 @@ class _CenterState extends ConsumerState<_Center> {
       }
     }
 
+    if (only != null) return fetch(only);
     if (pages.isEmpty) await fetch('snapshot');
     if (!valid() || legacy) return;
     await Future.wait([fetch('skills'), fetch('installed'), fetch('localMarket'), fetch('market')]);
@@ -564,68 +537,37 @@ class _CenterState extends ConsumerState<_Center> {
     }
   }
 
-  Future<void> searchOnline({String? name, String? cursor}) async {
-    if (!current || busy || onlineSearching || data['target'] == null) return;
-    final term = (name ?? await codexText(context, zh ? '搜索官方在线市场' : 'Search online marketplace', initial: query))
-        ?.trim();
-    if (!mounted || term == null || term.isEmpty || term.length > 200 || !current || busy || onlineSearching) return;
+  Future<void> searchOnline({required String name}) async {
+    final target = data['target'];
+    if (!current || busy || onlineSearching || target == null) return;
     final started = generation;
+    final chinese = zh;
+    final changed = chinese ? '主机或项目已更改，请重新打开搜索' : 'Host or project changed. Reopen search.';
+    bool valid() => current && generation == started && target == data['target'];
     setState(() => onlineSearching = true);
-    RowData? response;
+    RowData? selected;
     try {
-      response = await call('searchMarket', {'query': term, 'cursor': ?cursor});
-    } catch (e) {
-      if (mounted && current && generation == started) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(reason(e), maxLines: 3)));
-      }
+      selected = await showDialog<RowData>(
+        context: context,
+        builder: (_) => CodexOnlineSearch(
+          initial: name.trim(),
+          fetch: (term, cursor) async {
+            if (!valid()) throw StateError(changed);
+            final page = await call('searchMarket', {'query': term, 'cursor': ?cursor});
+            if (!valid() || (page['target'] != null && page['target'] != target)) throw StateError(changed);
+            return page;
+          },
+          describe: (e) {
+            if (!valid() || e is StateError) return changed;
+            if (isTimeout(e)) return chinese ? '在线搜索超时，请检查网络后重试' : 'Search timed out. Check your connection and retry.';
+            return reason(e);
+          },
+        ),
+      );
     } finally {
       if (mounted) setState(() => onlineSearching = false);
     }
-    if (!mounted || !current || generation != started || response == null) return;
-    final items = (response['plugins'] as List? ?? []).whereType<RowData>().toList();
-    final next = response['nextCursor'] as String?;
-    final selected = await showDialog<RowData>(
-      context: context,
-      builder: (ctx) => Dialog(
-        child: SizedBox(
-          width: 560,
-          height: 480,
-          child: Column(
-            children: [
-              ListTile(
-                title: Text(zh ? '官方在线搜索' : 'Online marketplace'),
-                subtitle: Text(term),
-                trailing: const CloseButton(),
-              ),
-              Expanded(
-                child: items.isEmpty
-                    ? Center(child: Text(zh ? '当前账号未返回匹配项' : 'No matches returned for this account'))
-                    : ListView.builder(
-                        itemCount: items.length,
-                        itemBuilder: (_, i) {
-                          final row = items[i];
-                          return ListTile(
-                            title: Text(row['interface']?['displayName'] ?? row['name']),
-                            subtitle: Text(row['interface']?['shortDescription'] ?? row['market'] ?? ''),
-                            trailing: const Icon(Icons.chevron_right),
-                            onTap: () => Navigator.pop(ctx, row),
-                          );
-                        },
-                      ),
-              ),
-              if (next != null)
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx, <String, dynamic>{'next': next}),
-                  child: Text(zh ? '下一页' : 'Next page'),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (selected == null || !current || generation != started) return;
-    if (selected['next'] != null) return searchOnline(name: term, cursor: selected['next'] as String);
-    await detail(selected, false);
+    if (selected != null && valid()) await detail(selected, false);
   }
 
   Future<void> browseOfficial([RowData? entry]) async {
@@ -756,8 +698,6 @@ class _CenterState extends ConsumerState<_Center> {
           cwd = value.trim().isEmpty ? null : value.trim();
           pages.clear();
           indexRows();
-          market = null;
-          category = null;
           refreshed = null;
         });
         return await load();
@@ -957,19 +897,19 @@ class _CenterState extends ConsumerState<_Center> {
     );
   }
 
-  Widget results(int tab) {
+  Widget results(int tab, List<RowData> items, String query, TextEditingController input) {
     final l = context.l10n;
-    final items = codexRows(data, tab, query)
-        .where(
-          (p) =>
-              tab == 2 ||
-              ((market == null || p['market'] == market) &&
-                  (category == null || p['interface']?['category'] == category)),
-        )
-        .toList();
     final section = ['market', 'installed', 'skills'][tab];
-    final failed = failures[section];
-    final showOnline = tab == 0 && (data['marketStatus'] != null || failed != null);
+    final failed = [
+      if (tab == 0)
+        if (failures['localMarket'] case final String message) ('localMarket', message),
+      if (failures[section] case final String message) (section, message),
+    ];
+    final showOnline =
+        tab == 0 &&
+        (data['marketStatus'] != null ||
+            loading.contains('market') && data['target'] != null ||
+            failures.containsKey('market'));
     return RefreshIndicator(
       onRefresh: () async {
         // The pull indicator should not cover results throughout a slow network read.
@@ -977,7 +917,7 @@ class _CenterState extends ConsumerState<_Center> {
       },
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        itemCount: (items.isEmpty ? 1 : items.length) + (failed == null ? 0 : 1) + (showOnline ? 1 : 0),
+        itemCount: (items.isEmpty ? 1 : items.length) + failed.length + (showOnline ? 1 : 0),
         itemBuilder: (_, i) {
           if (showOnline) {
             if (i == 0) {
@@ -996,28 +936,41 @@ class _CenterState extends ConsumerState<_Center> {
                 title: Text(zh ? '官方在线市场' : 'Online marketplace'),
                 subtitle: caption == null ? null : Text(caption),
                 trailing: TextButton(
-                  onPressed: busy || onlineSearching || data['target'] == null ? null : () => searchOnline(),
-                  child: Text(onlineSearching ? (zh ? '搜索中' : 'Searching') : (zh ? '在线搜索' : 'Search')),
+                  onPressed: busy || onlineSearching || data['target'] == null
+                      ? null
+                      : status == 'login-required'
+                      ? () => add('settings')
+                      : () => searchOnline(name: input.text),
+                  child: Text(status == 'login-required' ? l.commonSettings : (zh ? '在线搜索' : 'Search')),
                 ),
               );
             }
             i--;
           }
-          if (failed != null && i == 0) {
+          if (i < failed.length) {
+            final (key, message) = failed[i];
             return ListTile(
-              title: Text(zh ? '原生清单未刷新，保留可用内容' : 'Showing available entries', maxLines: 2),
-              subtitle: Text(failed, maxLines: 2, overflow: TextOverflow.ellipsis),
-              trailing: TextButton(onPressed: busy ? null : () => load(refresh: true), child: Text(l.commonRetry)),
+              title: Text(
+                key == 'localMarket'
+                    ? (zh ? '本地市场未刷新' : 'Local catalog unavailable')
+                    : (zh ? '原生清单未刷新，保留可用内容' : 'Showing available entries'),
+                maxLines: 2,
+              ),
+              subtitle: Text(message, maxLines: 2, overflow: TextOverflow.ellipsis),
+              trailing: TextButton(
+                onPressed: busy ? null : () => load(refresh: true, only: key),
+                child: Text(l.commonRetry),
+              ),
             );
           }
-          if (failed != null) i--;
+          i -= failed.length;
           return items.isEmpty
               ? Padding(
                   padding: const EdgeInsets.all(32),
                   child: Center(
                     child: loading.contains(section)
                         ? const CircularProgressIndicator()
-                        : Text(failed == null ? l.pluginsNoSearchResults(query) : ''),
+                        : Text(failed.isEmpty ? l.pluginsNoSearchResults(query) : ''),
                   ),
                 )
               : tile(items[i], tab == 2);
@@ -1108,46 +1061,16 @@ class _CenterState extends ConsumerState<_Center> {
                   ),
                 if ((data['errors'] as List? ?? []).isNotEmpty)
                   Text((data['errors'] as List).join('\n'), maxLines: 2, overflow: TextOverflow.ellipsis),
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: TextField(
-                    onChanged: (v) {
-                      debounce?.cancel();
-                      debounce = Timer(const Duration(milliseconds: 110), () {
-                        if (mounted) setState(() => query = v);
-                      });
-                    },
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(Icons.search),
-                      hintText: [l.activityVerbSearch, ?market, ?category].join(' · '),
-                      suffixIcon: PopupMenuButton<String>(
-                        icon: const Icon(Icons.filter_list),
-                        onSelected: (v) => setState(() {
-                          if (v.isEmpty) {
-                            market = null;
-                            category = null;
-                          } else if (v.startsWith('c:')) {
-                            category = category == v.substring(2) ? null : v.substring(2);
-                          } else {
-                            market = market == v.substring(2) ? null : v.substring(2);
-                          }
-                        }),
-                        itemBuilder: (_) => [
-                          PopupMenuItem(value: '', child: Text(l.pluginsMarketTitle)),
-                          for (final s in sources)
-                            CheckedPopupMenuItem(value: 's:$s', checked: s == market, child: Text(s)),
-                          if (categories.isNotEmpty) const PopupMenuDivider(),
-                          for (final c in categories)
-                            CheckedPopupMenuItem(value: 'c:$c', checked: c == category, child: Text(c)),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
                 Expanded(
                   child: TabBarView(
                     children: [
-                      for (int i = 0; i < 3; i++) results(i),
+                      for (int i = 0; i < 3; i++)
+                        CodexFilter(
+                          key: ValueKey((cwd, i)),
+                          tab: i,
+                          data: data,
+                          builder: (items, query, input) => results(i, items, query, input),
+                        ),
                       ListView(
                         children: [
                           if (!sources.any(_official))

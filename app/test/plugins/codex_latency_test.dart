@@ -17,15 +17,26 @@ void main() {
     final client = DshClient.withCarrier(carrier);
     addTearDown(client.close);
     var searches = 0;
+    final pending = Completer<void>();
     carrier.handlers[agentBackendsCallEndpoint] = (args) async {
       final req = args['request'] as Map;
       if (req['action'] == 'searchMarket') {
         searches++;
         expect(req['query'], 'extra');
+        if (searches == 1 || searches == 4) {
+          if (searches == 4) await pending.future;
+          expect(req['cursor'], isNull);
+        } else {
+          expect(req['cursor'], 'page-two');
+          if (searches == 2) throw DshRemoteException('agent-backends/codex-timeout', 'timeout');
+        }
         return {
           'ok': true,
           'result': {
+            'nextCursor': 'page-two',
             'plugins': [
+              if (searches == 3)
+                {'name': 'More online', 'id': 'more@demo', 'remotePluginId': 'plugins~Plugin_more', 'market': 'demo'},
               {
                 'name': 'Extra online',
                 'id': 'extra@openai-curated-remote',
@@ -67,14 +78,97 @@ void main() {
     await tester.tap(find.text('在线搜索'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField), 'extra');
+    await tester.pump();
+    expect(searches, 0);
+    expect(tester.widget<FilledButton>(find.byType(FilledButton).last).onPressed, isNotNull);
     await tester.tap(find.byType(FilledButton).last);
     await tester.pumpAndSettle();
     expect(find.text('Extra online'), findsOneWidget);
     expect(searches, 1);
+    await tester.tap(find.text('加载更多'));
+    await tester.pumpAndSettle();
+    expect(find.text('Extra online'), findsOneWidget);
+    await tester.tap(find.text('重试'));
+    await tester.pumpAndSettle();
+    expect(searches, 3);
+    expect(find.text('Extra online'), findsOneWidget);
+    expect(find.text('More online'), findsOneWidget);
+    expect(find.text('加载更多'), findsNothing);
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'extra');
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(searches, 3);
+    await tester.tap(find.text('在线搜索'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(searches, 4);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Extra online'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
+  testWidgets('a local catalog error retries alone while online discovery is pending', (tester) async {
+    usePhoneView(tester);
+    final carrier = FakePluginCarrier();
+    final client = DshClient.withCarrier(carrier);
+    addTearDown(client.close);
+    final slow = Completer<void>();
+    final calls = <String>[];
+    carrier.handlers[agentBackendsCallEndpoint] = (args) async {
+      final req = args['request'] as Map;
+      final section = req['section'] as String;
+      calls.add(section);
+      if (section == 'market') await slow.future;
+      if (section == 'localMarket' && req['refresh'] == false) {
+        throw DshRemoteException('agent-backends/codex-timeout', 'timeout');
+      }
+      return {
+        'ok': true,
+        'result': {
+          'section': section,
+          'target': 'phone',
+          'sources': ['demo'],
+          'plugins': [
+            if (section == 'market' || section == 'localMarket')
+              {'id': '$section@demo', 'name': section, 'market': 'demo'},
+          ],
+        },
+      };
+    };
+    await tester.pumpWidget(
+      testApp(
+        const CodexExtensionsPage(),
+        overrides: [
+          ...pluginOverrides(fakeHost(client, kind: HostKind.local)),
+          agentBackendsConnectionProvider.overrideWithValue(fakeHost(client, kind: HostKind.local)),
+          activeAgentBackendProvider.overrideWithValue(null),
+          agentNewChatCwdProvider.overrideWithValue(null),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('在线搜索'), findsOneWidget);
+    expect(calls.length, 5);
+    await tester.tap(find.text('重试'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(calls.skip(5), ['localMarket']);
+    expect(find.text('localMarket'), findsOneWidget);
+    slow.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('market'), findsOneWidget);
+    expect(find.text('localMarket'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   for (final mode in Brightness.values) {
     testWidgets('slow market, tab switching, search, timeout and recovery in $mode', (tester) async {
       usePhoneView(tester);
@@ -132,7 +226,13 @@ void main() {
         await tester.pump();
       }
 
+      await tester.tap(find.byIcon(Icons.filter_list));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CheckedPopupMenuItem<(bool, String)>, 'demo'));
+      await tester.pumpAndSettle();
+      expect(find.byIcon(Icons.clear), findsOneWidget);
       await tab(1);
+      expect(find.byIcon(Icons.clear), findsNothing);
       expect(find.text('tools'), findsWidgets);
       await tab(2);
       expect(find.text('entry-0'), findsWidgets);
@@ -140,12 +240,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 150));
       expect(find.text('entry-349'), findsWidgets);
       expect(find.text('entry-0'), findsNothing);
-      await tester.enterText(find.byType(TextField).first, '');
+      await tab(1);
+      expect(find.text('tools'), findsWidgets);
+      await tab(2);
+      expect(find.text('entry-349'), findsWidgets);
+      expect(find.text('entry-0'), findsNothing);
+      await tester.tap(find.byIcon(Icons.clear).first);
       await tester.pump(const Duration(milliseconds: 150));
       expect(calls.length, 5);
       await tester.pump(const Duration(seconds: 19));
       await tester.pump();
       await tab(0);
+      expect(find.byIcon(Icons.clear), findsOneWidget);
       expect(find.textContaining('原生清单未刷新'), findsNothing);
       expect(find.text('tools'), findsWidgets);
       expect(find.byType(LinearProgressIndicator), findsNothing);
