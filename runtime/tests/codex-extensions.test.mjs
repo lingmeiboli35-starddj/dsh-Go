@@ -326,6 +326,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
  if(!id)return;
  const send=result=>console.log(JSON.stringify({id,result}));
  if(method==='initialize')send({userAgent:'codex/0.177.4'});
+ if(method==='account/read')send({account:null});
  if(method==='plugin/list')setTimeout(()=>send({marketplaces:[],marketplaceLoadErrors:[]}),1800);
  if(method==='plugin/installed')send({marketplaces:[{name:'store',plugins:[{id:'ok@store',name:'ok',installed:true}]}]});
  if(method==='skills/list')send({data:[{skills:[{name:'demo',enabled:true}]}]});
@@ -390,5 +391,182 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     assert.equal(first.plugins[0].localMarket, false);
     assert.deepEqual(first, second);
     assert.equal(await readFile(join(root, 'global'), 'utf8'), '1');
+  },
+);
+
+test(
+  'empty signed-in directory is diagnosed and native search results install by remote identity',
+  { skip: process.platform === 'win32', timeout: 6000 },
+  async (t) => {
+    const { root } = await fixture(t);
+    const { extensions } = await import('../agent-host/lib/agents/codex-extensions.js');
+    const exe = join(root, 'catalog-failure');
+    const env = { PATH: process.env.PATH, HOME: root, CODEX_HOME: join(root, 'codex') };
+    await writeFile(
+      exe,
+      `#!/usr/bin/env node
+const readline=require('node:readline');
+const plugin={id:'extra@openai-curated-remote',remotePluginId:'plugins~Plugin_test123',name:'extra',availability:'AVAILABLE',installPolicy:'AVAILABLE',installed:false,enabled:false};
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const {method,id,params}=JSON.parse(line);
+ if(!id)return;
+ const send=result=>console.log(JSON.stringify({id,result}));
+ if(method==='initialize')send({userAgent:'codex/0.177.4'});
+ if(method==='account/read')send({account:{type:'chatgpt',email:'not-for-export@example.invalid'}});
+ if(method==='plugin/list')send({marketplaces:[]});
+ if(method==='plugin/search' && params.searchTerm==='extra')send({data:[{marketplaceName:'openai-curated-remote',plugin}],nextCursor:null});
+ if(method==='plugin/read' && params.pluginName===plugin.remotePluginId && params.remoteMarketplaceName==='openai-curated-remote')send({plugin:{summary:plugin}});
+ if(method==='plugin/install' && params.pluginName===plugin.remotePluginId)send({done:true});
+});`,
+      { mode: 0o700 },
+    );
+    const call = (input) => extensions(input, { exe, env });
+    const market = await call({ action: 'list', section: 'market' });
+    assert.equal(market.accountType, 'chatgpt');
+    assert.equal(market.marketStatus, 'online-empty');
+    assert.ok(!JSON.stringify(market).includes('not-for-export'));
+    const search = await call({ action: 'searchMarket', target: market.target, query: 'extra' });
+    const [row] = search.plugins;
+    assert.equal(row.remotePluginId, 'plugins~Plugin_test123');
+    const selector = { target: market.target, plugin: row.id, remotePluginId: row.remotePluginId };
+    assert.equal((await call({ action: 'details', ...selector })).plugin.summary.id, row.id);
+    assert.equal((await call({ action: 'install', ...selector })).done, true);
+  },
+);
+
+// Exercise the actual Codex app-server contract against a loopback service:
+// the directory cannot join installed inventory, but native search can still
+// find an eligible plugin, with its opaque service identity intact.
+test(
+  'real Codex reports the signed-in empty directory and recovers through search',
+  {
+    skip: !process.env.TEST_CODEX || process.platform === 'win32',
+    timeout: 25000,
+  },
+  async (t) => {
+    const { createServer } = await import('node:http');
+    const { root } = await fixture(t);
+    const { extensions } = await import('../agent-host/lib/agents/codex-extensions.js');
+    const home = join(root, 'codex');
+    const remoteId = 'plugins~Plugin_00000000000000000000000000000001';
+    const plugin = {
+      id: remoteId,
+      name: 'extra',
+      scope: 'GLOBAL',
+      installation_policy: 'AVAILABLE',
+      installation_policy_source: 'IMPLICIT_CANONICAL_APP',
+      authentication_policy: 'ON_USE',
+      status: 'ENABLED',
+      release: {
+        version: '1.0.0',
+        display_name: 'Extra online plugin',
+        description: 'A fixture',
+        app_ids: [],
+        skills: [],
+        interface: { short_description: 'Online fixture' },
+      },
+    };
+    const page = (plugins) => ({ plugins, pagination: { limit: 100, next_page_token: null } });
+    let searches = 0,
+      inventoryUnavailable = true;
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://localhost');
+      const send = (status, obj) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(obj));
+      };
+      if (url.pathname.endsWith('/accounts/check'))
+        return send(200, {
+          accounts: [
+            {
+              id: 'test-workspace',
+              workspace_backend_origin: 'https://chatgpt.com',
+              account_routing_override: 'NO_CONSTRAINT',
+            },
+          ],
+        });
+      if (url.pathname.endsWith('/ps/plugins/installed'))
+        return inventoryUnavailable
+          ? send(503, { error: 'test inventory unavailable' })
+          : send(200, page([]));
+      if (url.pathname.endsWith('/ps/plugins/list')) return send(200, page([plugin]));
+      if (url.pathname.endsWith('/ps/plugins/search')) {
+        searches++;
+        assert.equal(url.searchParams.get('q'), 'extra');
+        return send(200, page([plugin]));
+      }
+      if (url.pathname.endsWith('/ps/plugins/' + remoteId)) return send(200, plugin);
+      if (url.pathname.endsWith('/plugins/featured')) return send(200, []);
+      return send(404, {});
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    await writeFile(
+      join(home, 'config.toml'),
+      `chatgpt_base_url = "http://127.0.0.1:${server.address().port}/backend-api/"\ncli_auth_credentials_store = "file"\n[features]\nplugins = true\nremote_plugin = true\n`,
+    );
+    const encoded = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const idToken = [
+      encoded({ alg: 'none', typ: 'JWT' }),
+      encoded({
+        email: 'fixture@example.invalid',
+        'https://api.openai.com/auth': {
+          chatgpt_user_id: 'test-user',
+          chatgpt_account_id: 'test-workspace',
+          chatgpt_plan_type: 'plus',
+        },
+      }),
+      'dGVzdA',
+    ].join('.');
+    await writeFile(
+      join(home, 'auth.json'),
+      JSON.stringify({
+        auth_mode: 'chatgpt',
+        tokens: {
+          id_token: idToken,
+          access_token: 'test-only',
+          refresh_token: 'test-only',
+          account_id: 'test-workspace',
+        },
+        last_refresh: new Date().toISOString(),
+      }),
+    );
+    const env = {
+      PATH: process.env.PATH,
+      HOME: root,
+      CODEX_HOME: home,
+      DSH_GO_RUNTIME_ROOT: root,
+      HTTP_PROXY: 'http://127.0.0.1:1',
+      HTTPS_PROXY: 'http://127.0.0.1:1',
+      NO_PROXY: '127.0.0.1,localhost',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'protocol.allow',
+      GIT_CONFIG_VALUE_0: 'never',
+    };
+    const call = (input) => extensions(input, { exe: 'codex', env });
+    const market = await call({ action: 'list', section: 'market' });
+    assert.equal(market.accountType, 'chatgpt');
+    assert.equal(market.marketStatus, 'online-empty');
+    const search = await call({ action: 'searchMarket', target: market.target, query: 'extra' });
+    assert.equal(searches, 1);
+    const row = search.plugins.find((p) => p.remotePluginId === remoteId);
+    assert.ok(row, 'native online search result');
+    assert.equal(row.name, 'extra');
+    assert.equal(row.localMarket, false);
+    const request = {
+      action: 'details',
+      target: market.target,
+      plugin: row.id,
+      remotePluginId: row.remotePluginId,
+    };
+    // Native details also require installed inventory. Show a real failure
+    // while the service is down instead of granting fabricated availability.
+    await assert.rejects(call(request), /HTTP 503/);
+    inventoryUnavailable = false;
+    const detail = await call(request);
+    assert.equal(detail.plugin.summary.remotePluginId, remoteId);
   },
 );

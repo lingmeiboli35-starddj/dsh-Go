@@ -61,7 +61,7 @@ RowData mergeCodexSections(RowData pages) {
   final skills = pages['skills'] as RowData?;
   // The signed-in global list omits the on-device curated marketplace.
   // Keep both, collapsing only identical plugin IDs, regardless of reply order.
-  final catalogs = [if (localMarket != null && localMarket != market) localMarket, if (market != null) market];
+  final catalogs = [if (localMarket != null && localMarket != market) localMarket, ?market];
   final byId = {
     for (final page in catalogs)
       for (final p in (page['plugins'] as List? ?? []).whereType<RowData>()) p['id']: p,
@@ -92,6 +92,8 @@ RowData mergeCodexSections(RowData pages) {
   return {
     'target': (skills ?? installed ?? market ?? snapshot)?['target'],
     'version': (skills ?? installed ?? market)?['version'],
+    'accountType': market?['accountType'],
+    'marketStatus': market?['marketStatus'],
     'plugins': catalog,
     'installedRows': local.values.toList(),
     'skills': (skills ?? snapshot)?['skills'] ?? const [],
@@ -243,7 +245,7 @@ class _CenterState extends ConsumerState<_Center> {
     }
   }
 
-  bool busy = false;
+  bool busy = false, onlineSearching = false;
   String? error, progress;
   String query = '';
   String? market, category;
@@ -505,7 +507,11 @@ class _CenterState extends ConsumerState<_Center> {
       for (final (index, p) in items.indexed) {
         if (!current) return;
         setState(() => progress = "${index + 1}/${items.length} · ${p['name']}");
-        final args = {'plugin': p['id'], 'localMarket': p['localMarket'] == true};
+        final args = {
+          'plugin': p['id'],
+          'localMarket': p['localMarket'] == true,
+          'remotePluginId': ?p['remotePluginId'],
+        };
         try {
           final detail = (await call('details', args))['plugin'] as Map;
           final components = codexComponents(detail);
@@ -556,6 +562,70 @@ class _CenterState extends ConsumerState<_Center> {
         ),
       );
     }
+  }
+
+  Future<void> searchOnline({String? name, String? cursor}) async {
+    if (!current || busy || onlineSearching || data['target'] == null) return;
+    final term = (name ?? await codexText(context, zh ? '搜索官方在线市场' : 'Search online marketplace', initial: query))
+        ?.trim();
+    if (!mounted || term == null || term.isEmpty || term.length > 200 || !current || busy || onlineSearching) return;
+    final started = generation;
+    setState(() => onlineSearching = true);
+    RowData? response;
+    try {
+      response = await call('searchMarket', {'query': term, 'cursor': ?cursor});
+    } catch (e) {
+      if (mounted && current && generation == started) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(reason(e), maxLines: 3)));
+      }
+    } finally {
+      if (mounted) setState(() => onlineSearching = false);
+    }
+    if (!mounted || !current || generation != started || response == null) return;
+    final items = (response['plugins'] as List? ?? []).whereType<RowData>().toList();
+    final next = response['nextCursor'] as String?;
+    final selected = await showDialog<RowData>(
+      context: context,
+      builder: (ctx) => Dialog(
+        child: SizedBox(
+          width: 560,
+          height: 480,
+          child: Column(
+            children: [
+              ListTile(
+                title: Text(zh ? '官方在线搜索' : 'Online marketplace'),
+                subtitle: Text(term),
+                trailing: const CloseButton(),
+              ),
+              Expanded(
+                child: items.isEmpty
+                    ? Center(child: Text(zh ? '当前账号未返回匹配项' : 'No matches returned for this account'))
+                    : ListView.builder(
+                        itemCount: items.length,
+                        itemBuilder: (_, i) {
+                          final row = items[i];
+                          return ListTile(
+                            title: Text(row['interface']?['displayName'] ?? row['name']),
+                            subtitle: Text(row['interface']?['shortDescription'] ?? row['market'] ?? ''),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => Navigator.pop(ctx, row),
+                          );
+                        },
+                      ),
+              ),
+              if (next != null)
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, <String, dynamic>{'next': next}),
+                  child: Text(zh ? '下一页' : 'Next page'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (selected == null || !current || generation != started) return;
+    if (selected['next'] != null) return searchOnline(name: term, cursor: selected['next'] as String);
+    await detail(selected, false);
   }
 
   Future<void> browseOfficial([RowData? entry]) async {
@@ -755,7 +825,12 @@ class _CenterState extends ConsumerState<_Center> {
         }, origin: name);
       }
       final d =
-          (await call('details', {'plugin': row['id'], 'localMarket': row['localMarket'] == true}))['plugin'] as Map;
+          (await call('details', {
+                'plugin': row['id'],
+                'localMarket': row['localMarket'] == true,
+                'remotePluginId': ?row['remotePluginId'],
+              }))['plugin']
+              as Map;
       if (!mounted || !current) return;
       final components = codexComponents(d);
       final desc = [
@@ -772,15 +847,17 @@ class _CenterState extends ConsumerState<_Center> {
         row['disabledReason'],
         ...components,
       ].whereType<String>().join('\n');
-      final installed = row['installed'] == true;
+      final authoritative = d['summary'] is Map ? d['summary'] as Map : row;
+      final installed = authoritative['installed'] == true;
       final title = installed ? l.hubPluginUninstall : l.commonInstall;
-      if (row['installPolicy'] == 'NOT_AVAILABLE' || (!installed && row['availability'] != 'AVAILABLE')) {
+      if (authoritative['installPolicy'] == 'NOT_AVAILABLE' ||
+          (!installed && authoritative['availability'] != 'AVAILABLE')) {
         await confirm(name, desc);
         return;
       }
       await change(
         installed ? 'uninstall' : 'install',
-        {'plugin': row['id'], 'localMarket': row['localMarket'] == true},
+        {'plugin': row['id'], 'localMarket': row['localMarket'] == true, 'remotePluginId': ?row['remotePluginId']},
         '$title · $name',
         desc,
       );
@@ -820,7 +897,13 @@ class _CenterState extends ConsumerState<_Center> {
           ? () => browseOfficial({...row, 'category': row['interface']['category']})
           : () => detail(row, skill),
       trailing: preview
-          ? const Icon(Icons.info_outline)
+          ? (data['accountType'] == 'chatgpt'
+                ? IconButton(
+                    tooltip: zh ? '查询在线插件' : 'Find online',
+                    icon: const Icon(Icons.manage_search),
+                    onPressed: busy || onlineSearching ? null : () => searchOnline(name: name),
+                  )
+                : const Icon(Icons.info_outline))
           : snapshot
           ? const Icon(Icons.storage_outlined)
           : system
@@ -886,6 +969,7 @@ class _CenterState extends ConsumerState<_Center> {
         .toList();
     final section = ['market', 'installed', 'skills'][tab];
     final failed = failures[section];
+    final showOnline = tab == 0 && (data['marketStatus'] != null || failed != null);
     return RefreshIndicator(
       onRefresh: () async {
         // The pull indicator should not cover results throughout a slow network read.
@@ -893,8 +977,32 @@ class _CenterState extends ConsumerState<_Center> {
       },
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        itemCount: (items.isEmpty ? 1 : items.length) + (failed == null ? 0 : 1),
+        itemCount: (items.isEmpty ? 1 : items.length) + (failed == null ? 0 : 1) + (showOnline ? 1 : 0),
         itemBuilder: (_, i) {
+          if (showOnline) {
+            if (i == 0) {
+              final status = data['marketStatus'];
+              final caption = switch (status) {
+                'online-empty' =>
+                  zh
+                      ? '已登录，但 Codex 在线目录未返回插件。可尝试在线搜索。'
+                      : 'Signed in, but the online catalog returned no plugins. Try online search.',
+                'login-required' => zh ? '使用 ChatGPT 账号登录后可查询在线市场' : 'Sign in with ChatGPT to browse online plugins',
+                'unknown' => zh ? '未能确认在线目录和登录状态' : 'Could not confirm online catalog or sign-in',
+                _ => null,
+              };
+              return ListTile(
+                leading: const Icon(Icons.cloud_outlined),
+                title: Text(zh ? '官方在线市场' : 'Online marketplace'),
+                subtitle: caption == null ? null : Text(caption),
+                trailing: TextButton(
+                  onPressed: busy || onlineSearching || data['target'] == null ? null : () => searchOnline(),
+                  child: Text(onlineSearching ? (zh ? '搜索中' : 'Searching') : (zh ? '在线搜索' : 'Search')),
+                ),
+              );
+            }
+            i--;
+          }
           if (failed != null && i == 0) {
             return ListTile(
               title: Text(zh ? '原生清单未刷新，保留可用内容' : 'Showing available entries', maxLines: 2),

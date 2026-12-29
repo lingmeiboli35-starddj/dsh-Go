@@ -11,6 +11,70 @@ import '../chat/support/harness.dart';
 import 'support/fake_plugin_host.dart';
 
 void main() {
+  testWidgets('signed-in empty directory explains the state and searches real online entries', (tester) async {
+    usePhoneView(tester);
+    final carrier = FakePluginCarrier();
+    final client = DshClient.withCarrier(carrier);
+    addTearDown(client.close);
+    var searches = 0;
+    carrier.handlers[agentBackendsCallEndpoint] = (args) async {
+      final req = args['request'] as Map;
+      if (req['action'] == 'searchMarket') {
+        searches++;
+        expect(req['query'], 'extra');
+        return {
+          'ok': true,
+          'result': {
+            'plugins': [
+              {
+                'name': 'Extra online',
+                'id': 'extra@openai-curated-remote',
+                'remotePluginId': 'plugins~Plugin_extra',
+                'market': 'openai-curated-remote',
+                'localMarket': false,
+              },
+            ],
+          },
+        };
+      }
+      final section = req['section'] as String;
+      return {
+        'ok': true,
+        'result': {
+          'section': section,
+          'target': 'phone',
+          'plugins': [],
+          'skills': [],
+          'sources': [],
+          if (section == 'market') ...{'marketStatus': 'online-empty', 'accountType': 'chatgpt'},
+        },
+      };
+    };
+    await tester.pumpWidget(
+      testApp(
+        const CodexExtensionsPage(),
+        overrides: [
+          ...pluginOverrides(fakeHost(client, kind: HostKind.local)),
+          agentBackendsConnectionProvider.overrideWithValue(fakeHost(client, kind: HostKind.local)),
+          activeAgentBackendProvider.overrideWithValue(null),
+          agentNewChatCwdProvider.overrideWithValue(null),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.textContaining('在线目录未返回插件'), findsOneWidget);
+    await tester.tap(find.text('在线搜索'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), 'extra');
+    await tester.tap(find.byType(FilledButton).last);
+    await tester.pumpAndSettle();
+    expect(find.text('Extra online'), findsOneWidget);
+    expect(searches, 1);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
   for (final mode in Brightness.values) {
     testWidgets('slow market, tab switching, search, timeout and recovery in $mode', (tester) async {
       usePhoneView(tester);

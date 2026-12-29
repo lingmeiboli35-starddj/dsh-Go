@@ -48,14 +48,6 @@ jobs:
           TEST_CODEX=1 PATH="$RUNNER_TEMP/codex/node_modules/.bin:$PATH" node --test runtime/tests/codex-extensions.test.mjs
           (cd packages/dsh_client && export PUB_HOSTED_URL=https://pub.flutter-io.cn && dart pub get --enforce-lockfile && dart test test/agent_backend_ops_test.dart)
           (cd app && flutter pub get --enforce-lockfile && flutter test test/plugins/codex_extensions_test.dart test/plugins/codex_latency_test.dart test/plugins/plugins_screen_test.dart)
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: runtime/.cache
-          key: codex-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
-      - name: Build and verify the arm64 engine
-        run: |
-          bash runtime/build-runtime.sh arm64-v8a
-          python3 -I tooling/check_runtime_bundle.py arm64
       - name: Restore the persistent Codex preview signing key
         env:
           PREVIEW_KEY: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
@@ -67,6 +59,14 @@ jobs:
           key="$HOME/.android/debug.keystore"
           printf '%s' "$PREVIEW_KEY" | base64 --decode > "$key"
           keytool -exportcert -alias androiddebugkey -keystore "$key" -storepass android | sha256sum | cut -d' ' -f1 > "$RUNNER_TEMP/preview-cert"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: runtime/.cache
+          key: codex-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+      - name: Build and verify the arm64 engine
+        run: |
+          bash runtime/build-runtime.sh arm64-v8a
+          python3 -I tooling/check_runtime_bundle.py arm64
       - name: Build the updatable arm64 release APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
