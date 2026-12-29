@@ -1,168 +1,133 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import '../../l10n/l10n.dart';
 import 'codex_filter.dart';
 
-class CodexOnlineSearch extends StatefulWidget {
-  const CodexOnlineSearch({super.key, required this.initial, required this.fetch, required this.describe});
-  final String initial;
-  final Future<RowData> Function(String query, String? cursor) fetch;
-  final String Function(Object error) describe;
-
-  @override
-  State<CodexOnlineSearch> createState() => _CodexOnlineSearchState();
-}
-
-class _CodexOnlineSearchState extends State<CodexOnlineSearch> {
-  late final input = TextEditingController(text: widget.initial);
+Future<RowData?> pickCodexPlugin(
+  BuildContext context, {
+  String initial = '',
+  List<RowData>? preview,
+  String? note,
+  Future<RowData> Function(String, String?)? fetch,
+  required String Function(Object) describe,
+}) {
+  final l = context.l10n;
+  final zh = l.localeName.startsWith('zh');
+  final online = fetch != null;
+  final ids = <String>{}, cursors = <String>{};
   final rows = <RowData>[];
-  final ids = <String>{};
-  final cursors = <String>{};
+  var term = initial.trim();
   String? next, error;
-  bool loading = false, searched = false;
+  bool canSearch() => term.isNotEmpty && term.length <= 200;
 
-  @override
-  void initState() {
-    super.initState();
-    if (widget.initial.isNotEmpty && widget.initial.length <= 200) unawaited(search());
-  }
-
-  @override
-  void dispose() {
-    input.dispose();
-    super.dispose();
-  }
-
-  Future<void> search({bool more = false}) async {
-    final term = input.text.trim();
-    if (loading || term.isEmpty || term.length > 200) return;
-    final cursor = more ? next : null;
-    setState(() {
-      loading = true;
-      error = null;
-      if (!more) {
-        rows.clear();
-        ids.clear();
-        cursors.clear();
-        next = null;
-      }
-    });
-    try {
-      final page = await widget.fetch(term, cursor);
-      if (!mounted) return;
-      for (final row in (page['plugins'] as List? ?? []).whereType<RowData>()) {
-        final id = row['remotePluginId'] ?? row['id'];
-        if (id is String && ids.add(id)) rows.add(row);
-      }
-      // Record only successful pages so a failed request can retry the same cursor.
-      if (cursor != null) cursors.add(cursor);
-      final token = page['nextCursor'];
-      next = token is String && token.isNotEmpty && !cursors.contains(token) ? token : null;
-    } catch (e) {
-      if (mounted) error = widget.describe(e);
-    } finally {
-      if (mounted) {
-        setState(() {
-          loading = false;
-          searched = true;
-        });
-      }
+  Future<void> load(String? cursor) async {
+    if (cursor == null) {
+      ids.clear();
+      cursors.clear();
+      rows.clear();
+      next = null;
     }
+    final page = await fetch!(term, cursor);
+    for (final row in (page['plugins'] as List? ?? const []).whereType<RowData>()) {
+      final id = row['remotePluginId'] ?? row['id'];
+      if (id is String && ids.add(id)) rows.add(row);
+    }
+    // Consume cursors on success only. A failed page must remain retryable.
+    if (cursor != null) cursors.add(cursor);
+    final token = page['nextCursor'];
+    next = token is String && token.isNotEmpty && !cursors.contains(token) ? token : null;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final l = context.l10n;
-    final zh = l.localeName.startsWith('zh');
-    final term = input.text.trim();
-    return Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: SizedBox(
-        width: 560,
-        height: 530,
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 4, 4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextFormField(
-                      controller: input,
-                      readOnly: loading,
-                      autofocus: term.isEmpty,
-                      textInputAction: TextInputAction.search,
-                      onFieldSubmitted: (_) => search(),
-                      onChanged: (_) => setState(() {
-                        searched = false;
-                        error = next = null;
-                        rows.clear();
-                      }),
-                      decoration: InputDecoration(
-                        labelText: zh ? '官方在线搜索' : 'Online marketplace',
-                        errorText: term.length > 200 ? (zh ? '最多 200 个字符' : 'Limit 200 characters') : null,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  FilledButton(
-                    onPressed: loading || term.isEmpty || term.length > 200
-                        ? null
-                        : () {
-                            FocusScope.of(context).unfocus();
-                            search();
-                          },
-                    child: Text(zh ? '搜索' : 'Search'),
-                  ),
-                  const CloseButton(),
-                ],
-              ),
-            ),
-            if (loading) const LinearProgressIndicator(),
-            Expanded(
-              child: ListView.builder(
-                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                itemCount: rows.length + 1,
-                itemBuilder: (_, i) {
-                  if (i == rows.length) {
-                    if (loading || !searched) return const SizedBox.shrink();
-                    return Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        children: [
-                          if (error != null) ...[
-                            Text(error!, maxLines: 3, overflow: TextOverflow.ellipsis),
-                            TextButton(
-                              onPressed: () => search(more: next != null),
-                              child: Text(l.commonRetry),
-                            ),
-                          ] else if (next != null)
-                            TextButton(onPressed: () => search(more: true), child: Text(zh ? '加载更多' : 'Load more'))
-                          else if (rows.isEmpty)
-                            Text(zh ? '当前账号未返回匹配项' : 'No matches returned for this account'),
-                        ],
-                      ),
-                    );
-                  }
-                  final row = rows[i];
-                  return ListTile(
-                    title: Text(row['interface']?['displayName'] ?? row['name']),
-                    subtitle: Text(
-                      row['interface']?['shortDescription'] ?? row['market'] ?? '',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.pop(context, row),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
+  bool loading = false, ready = false, autoSearch = online && canSearch();
+  Widget body(BuildContext ctx, StateSetter redraw) {
+    Future<void> submit([String? cursor]) async {
+      if (!ctx.mounted || !canSearch() || loading) return;
+      FocusScope.of(ctx).unfocus();
+      redraw(() => loading = true);
+      try {
+        error = null;
+        await load(cursor);
+      } catch (e) {
+        if (ctx.mounted) error = describe(e);
+      }
+      if (!ctx.mounted) return;
+      redraw(() {
+        loading = false;
+        ready = true;
+      });
+    }
+
+    if (autoSearch) {
+      autoSearch = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) => submit());
+    }
+    final filter = term.toLowerCase();
+    final shown =
+        preview?.where((r) => "${r['name']} ${r['category']}".toLowerCase().contains(filter)).toList() ?? rows;
+    final field = TextFormField(
+      initialValue: initial,
+      readOnly: loading,
+      autofocus: online && initial.isEmpty,
+      textInputAction: TextInputAction.search,
+      onFieldSubmitted: online ? (_) => submit() : null,
+      onChanged: (v) => redraw(() {
+        term = v.trim();
+        ready = false;
+        rows.clear();
+      }),
+      decoration: InputDecoration(
+        labelText: online ? (zh ? '官方在线搜索' : 'Online marketplace') : l.activityVerbSearch,
+        errorText: online && term.length > 200 ? (zh ? '最多 200 个字符' : 'Limit 200 characters') : null,
       ),
     );
+    final header = Row(
+      children: [
+        Expanded(child: field),
+        if (online) FilledButton(onPressed: loading || !canSearch() ? null : submit, child: Text(zh ? '搜索' : 'Search')),
+        const CloseButton(),
+      ],
+    );
+    Widget result(BuildContext ctx, int i) {
+      if (i == shown.length) {
+        if (error != null) {
+          final retry = TextButton(onPressed: () => submit(next), child: Text(l.commonRetry));
+          return ListTile(
+            title: Text(error!, maxLines: 3, overflow: TextOverflow.ellipsis),
+            trailing: retry,
+          );
+        }
+        if (next != null) return TextButton(onPressed: () => submit(next), child: Text(zh ? '加载更多' : 'Load more'));
+        return Center(child: Text(zh ? '当前账号未返回匹配项' : 'No matches returned for this account'));
+      }
+      final row = shown[i], info = row['interface'];
+      final summary = info?['shortDescription'] ?? row['category'] ?? row['market'] ?? '';
+      return ListTile(
+        title: Text(info?['displayName'] ?? row['name']),
+        subtitle: Text(summary, maxLines: 2, overflow: TextOverflow.ellipsis),
+        trailing: const Icon(Icons.chevron_right),
+        onTap: () => Navigator.pop(ctx, row),
+      );
+    }
+
+    final footer = ready && !loading && (error != null || next != null || shown.isEmpty);
+    final list = ListView.builder(
+      itemCount: shown.length + (footer ? 1 : 0),
+      itemBuilder: result,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+    );
+    return Column(
+      children: [
+        if (note != null) ListTile(title: const Text('Codex official · GitHub'), subtitle: Text(note)),
+        Padding(padding: const EdgeInsets.fromLTRB(16, 12, 4, 4), child: header),
+        if (loading) const LinearProgressIndicator(),
+        Expanded(child: list),
+      ],
+    );
   }
+
+  final child = SizedBox(width: 560, height: 530, child: StatefulBuilder(builder: body));
+  return showDialog(
+    context: context,
+    builder: (_) => Dialog(insetPadding: const EdgeInsets.all(12), child: child),
+  );
 }

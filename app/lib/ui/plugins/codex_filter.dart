@@ -6,17 +6,27 @@ import '../../l10n/l10n.dart';
 
 typedef RowData = Map<String, dynamic>;
 
-String _searchText(RowData row) => [
-  row['name'],
-  row['market'],
-  row['description'],
-  row['pluginId'],
-  row['scope'],
-  row['keywords'],
-  row['interface']?['displayName'],
-  row['interface']?['shortDescription'],
-  row['interface']?['category'],
-].where((value) => value != null).join(' ').toLowerCase();
+final _space = RegExp(r'\s+');
+String _searchText(RowData r) {
+  final info = r['interface'];
+  return [
+    ?r['name'],
+    ?r['market'],
+    ?r['description'],
+    ?r['pluginId'],
+    ?r['scope'],
+    ?r['keywords'],
+    ?info?['displayName'],
+    ?info?['shortDescription'],
+    ?info?['category'],
+  ].join(' ').toLowerCase();
+}
+
+Object? _source(RowData data, int tab) => switch (tab) {
+  2 => data['skills'],
+  1 => data['installedRows'] ?? data['plugins'],
+  _ => data['plugins'],
+};
 
 List<RowData> codexRows(
   RowData data,
@@ -26,21 +36,22 @@ List<RowData> codexRows(
   String? market,
   String? category,
 }) {
-  final key = tab == 2
-      ? 'skills'
-      : tab == 1 && data.containsKey('installedRows')
-      ? 'installedRows'
-      : 'plugins';
-  final rows = (data[key] as List? ?? const []).whereType<RowData>();
-  final words = query.toLowerCase().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
-  return rows.where((row) {
-    if (tab == 1 && row['installed'] != true) return false;
-    if (market != null && row['market'] != market) return false;
-    if (category != null && row['interface']?['category'] != category) return false;
-    if (words.isEmpty) return true;
-    final text = index?.putIfAbsent(row, () => _searchText(row)) ?? _searchText(row);
-    return words.every(text.contains);
-  }).toList();
+  final term = query.trim().toLowerCase();
+  final words = term.isEmpty ? const <String>[] : term.split(_space);
+  final rows = _source(data, tab) as List? ?? const [];
+  if (words.isEmpty && market == null && category == null && tab != 1 && rows is List<RowData>) return rows;
+  final matches = <RowData>[];
+  for (final row in rows) {
+    if (row is! RowData || (tab == 1 && row['installed'] != true)) continue;
+    if (market != null && row['market'] != market) continue;
+    if (category != null && row['interface']?['category'] != category) continue;
+    if (words.isNotEmpty) {
+      final text = index == null ? _searchText(row) : index[row] ??= _searchText(row);
+      if (!words.every(text.contains)) continue;
+    }
+    matches.add(row);
+  }
+  return matches;
 }
 
 class CodexFilter extends StatefulWidget {
@@ -48,7 +59,6 @@ class CodexFilter extends StatefulWidget {
   final int tab;
   final RowData data;
   final Widget Function(List<RowData>, String, TextEditingController) builder;
-
   @override
   State<CodexFilter> createState() => _CodexFilterState();
 }
@@ -56,49 +66,29 @@ class CodexFilter extends StatefulWidget {
 class _CodexFilterState extends State<CodexFilter> with AutomaticKeepAliveClientMixin {
   final input = TextEditingController();
   final index = Map<RowData, String>.identity();
+  String? market, category;
   Timer? debounce;
   String query = '';
-  String? market, category;
-  late List<RowData> items;
+  List<RowData>? items;
+  Object? source;
   Set<String> sources = {}, categories = {};
+
+  bool get filtered => market != null || category != null;
+  void updateCatalog() {
+    index.clear();
+    items = null;
+    final all = codexRows(widget.data, widget.tab, '');
+    if (widget.tab != 2) {
+      sources = all.map((r) => r['market']).whereType<String>().toSet();
+      categories = all.map((r) => r['interface']?['category']).whereType<String>().toSet();
+      if (!sources.contains(market)) market = null;
+      if (!categories.contains(category)) category = null;
+    }
+    if (query.isEmpty && !filtered) items = all;
+  }
 
   @override
   bool get wantKeepAlive => true;
-
-  @override
-  void initState() {
-    super.initState();
-    updateCatalog();
-  }
-
-  @override
-  void didUpdateWidget(CodexFilter oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.data == widget.data) return;
-    if (widget.tab == 2 && identical(oldWidget.data['skills'], widget.data['skills'])) return;
-    updateCatalog();
-  }
-
-  void updateCatalog() {
-    index.clear();
-    if (widget.tab != 2) {
-      final rows = codexRows(widget.data, widget.tab, '');
-      sources = rows.map((row) => row['market']).whereType<String>().toSet();
-      categories = rows.map((row) => row['interface']?['category']).whereType<String>().toSet();
-      if (!sources.contains(market)) market = null;
-      if (!categories.contains(category)) category = null;
-      if (query.isEmpty && market == null && category == null) {
-        items = rows;
-        return;
-      }
-    }
-    filter();
-  }
-
-  void filter() {
-    items = codexRows(widget.data, widget.tab, query, index: index, market: market, category: category);
-  }
-
   @override
   void dispose() {
     debounce?.cancel();
@@ -106,74 +96,71 @@ class _CodexFilterState extends State<CodexFilter> with AutomaticKeepAliveClient
     super.dispose();
   }
 
+  void refresh() => setState(() {
+    query = input.text;
+    items = null;
+  });
+
+  void clear() {
+    debounce?.cancel();
+    input.clear();
+    market = category = null;
+    refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    final zh = context.l10n.localeName.startsWith('zh');
-    final filtered = market != null || category != null;
+    final l = context.l10n;
+    final current = _source(widget.data, widget.tab);
+    if (!identical(source, current)) {
+      source = current;
+      updateCatalog();
+    }
+    final active = query.isNotEmpty || filtered;
+    final shown = items ??= codexRows(widget.data, widget.tab, query, index: index, market: market, category: category);
+    final zh = l.localeName.startsWith('zh');
+    CheckedPopupMenuItem<(bool, String)> option(bool group, String v) =>
+        CheckedPopupMenuItem(value: (group, v), checked: (group ? category : market) == v, child: Text(v));
+    final actions = [
+      if (active) IconButton(icon: const Icon(Icons.clear), tooltip: l.commonClear, onPressed: clear),
+      if (sources.isNotEmpty || categories.isNotEmpty)
+        PopupMenuButton<(bool, String)>(
+          icon: const Icon(Icons.filter_list),
+          tooltip: zh ? '筛选' : 'Filter',
+          onSelected: (v) {
+            if (v.$1) {
+              category = category == v.$2 ? null : v.$2;
+            } else {
+              market = market == v.$2 ? null : v.$2;
+            }
+            refresh();
+          },
+          itemBuilder: (_) => [
+            for (final s in sources) option(false, s),
+            if (categories.isNotEmpty && sources.isNotEmpty) const PopupMenuDivider(),
+            for (final c in categories) option(true, c),
+          ],
+        ),
+    ];
+    final field = TextField(
+      controller: input,
+      onChanged: (_) {
+        debounce?.cancel();
+        debounce = Timer(const Duration(milliseconds: 110), refresh);
+      },
+      decoration: InputDecoration(
+        prefixIcon: const Icon(Icons.search),
+        hintText: context.l10n.activityVerbSearch,
+        labelText: filtered ? [?market, ?category].join(' · ') : null,
+        suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: actions),
+      ),
+    );
+    final list = KeyedSubtree(key: ValueKey((query, market, category)), child: widget.builder(shown, query, input));
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: TextField(
-            controller: input,
-            onChanged: (v) {
-              debounce?.cancel();
-              debounce = Timer(
-                const Duration(milliseconds: 110),
-                () => setState(() {
-                  query = v;
-                  filter();
-                }),
-              );
-            },
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
-              hintText: context.l10n.activityVerbSearch,
-              labelText: filtered ? [?market, ?category].join(' · ') : null,
-              suffixIcon: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (query.isNotEmpty || filtered)
-                    IconButton(
-                      icon: const Icon(Icons.clear),
-                      tooltip: zh ? '清空搜索和筛选' : 'Clear search and filters',
-                      onPressed: () => setState(() {
-                        debounce?.cancel();
-                        input.clear();
-                        query = '';
-                        market = category = null;
-                        filter();
-                      }),
-                    ),
-                  if (sources.isNotEmpty || categories.isNotEmpty)
-                    PopupMenuButton<(bool, String)>(
-                      icon: const Icon(Icons.filter_list),
-                      tooltip: zh ? '筛选' : 'Filter',
-                      onSelected: (v) => setState(() {
-                        if (v.$1) {
-                          category = category == v.$2 ? null : v.$2;
-                        } else {
-                          market = market == v.$2 ? null : v.$2;
-                        }
-                        filter();
-                      }),
-                      itemBuilder: (_) => [
-                        for (final s in sources)
-                          CheckedPopupMenuItem(value: (false, s), checked: s == market, child: Text(s)),
-                        if (categories.isNotEmpty && sources.isNotEmpty) const PopupMenuDivider(),
-                        for (final c in categories)
-                          CheckedPopupMenuItem(value: (true, c), checked: c == category, child: Text(c)),
-                      ],
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        Expanded(
-          child: KeyedSubtree(key: ValueKey((query, market, category)), child: widget.builder(items, query, input)),
-        ),
+        Padding(padding: const EdgeInsets.all(12), child: field),
+        Expanded(child: list),
       ],
     );
   }

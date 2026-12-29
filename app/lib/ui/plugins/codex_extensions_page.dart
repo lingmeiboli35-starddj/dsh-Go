@@ -23,6 +23,18 @@ export 'codex_filter.dart' show RowData, codexRows;
 
 bool _official(Object? name) => name == 'openai-curated' || name == 'openai-curated-remote';
 
+// The bundled index is read-only and shared by the feed and offline picker.
+final _previews = <RowData>[
+  for (final e in codexPublicIndex.entries)
+    {
+      'name': e.key,
+      'market': 'OpenAI · GitHub',
+      'preview': true,
+      'category': e.value,
+      'interface': {'category': e.value},
+    },
+];
+
 // A delayed result may only replace its own section. Installed state comes
 // from the local RPC even when a remote marketplace omits a cached plugin.
 RowData mergeCodexSections(RowData pages) {
@@ -39,6 +51,8 @@ RowData mergeCodexSections(RowData pages) {
       for (final p in (page['plugins'] as List? ?? []).whereType<RowData>()) p['id']: p,
   };
   final rows = byId.values;
+  List<String> values(String key) =>
+      <String>{for (final page in catalogs) ...(page[key] as List? ?? []).whereType<String>()}.toList();
   final local = <dynamic, RowData>{
     for (final p in rows)
       if (p['installed'] == true) p['id']: p,
@@ -50,16 +64,7 @@ RowData mergeCodexSections(RowData pages) {
   }
   final catalog = <RowData>[for (final row in rows) local[row['id']] ?? row];
   if (!catalog.any((p) => _official(p['market']))) {
-    catalog.addAll([
-      for (final e in codexPublicIndex.entries)
-        if (!local.containsKey('${e.key}@openai-curated'))
-          {
-            'name': e.key,
-            'market': 'OpenAI · GitHub',
-            'preview': true,
-            'interface': {'category': e.value},
-          },
-    ]);
+    catalog.addAll(_previews.where((p) => !local.containsKey("${p['name']}@openai-curated")));
   }
   return {
     'target': (skills ?? installed ?? market ?? snapshot)?['target'],
@@ -69,10 +74,8 @@ RowData mergeCodexSections(RowData pages) {
     'plugins': catalog,
     'installedRows': local.values.toList(),
     'skills': (skills ?? snapshot)?['skills'] ?? const [],
-    'sources': catalogs.isEmpty
-        ? (installed?['sources'] ?? const [])
-        : <String>{for (final page in catalogs) ...(page['sources'] as List? ?? []).whereType<String>()}.toList(),
-    'errors': {for (final page in catalogs) ...(page['errors'] as List? ?? []).whereType<String>()}.toList(),
+    'sources': catalogs.isEmpty ? (installed?['sources'] ?? const []) : values('sources'),
+    'errors': values('errors'),
   };
 }
 
@@ -209,12 +212,12 @@ class _CenterState extends ConsumerState<_Center> {
     data = mergeCodexSections(pages);
     candidates = codexUpdateCandidates(data);
     installedNames.clear();
-    for (final p in codexRows(data, 1, '')) {
+    for (final p in data['installedRows'] as List<RowData>) {
       (installedNames[p['market']] ??= []).add(p['name']);
     }
   }
 
-  bool busy = false, onlineSearching = false;
+  bool busy = false, browsing = false;
   String? error, progress;
   DateTime? refreshed;
   bool get zh => context.l10n.localeName.startsWith('zh');
@@ -244,6 +247,8 @@ class _CenterState extends ConsumerState<_Center> {
     if (busy || !current) return;
     if (only == null ? refresh && loading.isNotEmpty : !failures.containsKey(only)) return;
     // A single retry belongs to the existing refresh. Keep pending siblings valid.
+    // The online RPC has a 68s budget within the 90s transport deadline.
+    const seconds = {'skills': 18, 'installed': 18, 'localMarket': 18, 'market': 86};
     final request = only == null ? ++generation : generation;
     bool valid() => current && request == generation;
     setState(() {
@@ -256,21 +261,13 @@ class _CenterState extends ConsumerState<_Center> {
       failures.clear();
       loading
         ..clear()
-        ..addAll(['skills', 'installed', 'localMarket', 'market']);
+        ..addAll(seconds.keys);
     });
     bool legacy = false;
     Future<void> fetch(String section) async {
       try {
-        final value = await call('list', {'section': section, 'refresh': refresh}).timeout(
-          Duration(
-            seconds: switch (section) {
-              'snapshot' => 4,
-              // Allow for server startup, the 68s global RPC and transport within the 90s channel deadline.
-              'market' => 86,
-              _ => 18,
-            },
-          ),
-        );
+        final limit = Duration(seconds: section == 'snapshot' ? 4 : seconds[section]!);
+        final value = await call('list', {'section': section, 'refresh': refresh}).timeout(limit);
         if (!valid()) return;
         setState(() {
           if (value['section'] == null) {
@@ -311,24 +308,33 @@ class _CenterState extends ConsumerState<_Center> {
     if (only != null) return fetch(only);
     if (pages.isEmpty) await fetch('snapshot');
     if (!valid() || legacy) return;
-    await Future.wait([fetch('skills'), fetch('installed'), fetch('localMarket'), fetch('market')]);
+    await Future.wait(seconds.keys.map(fetch));
   }
 
-  Future<bool> confirm(String title, String text) async {
+  Future<bool> confirm(String title, String text, {bool readOnly = false}) async {
     final l = context.l10n;
-    return await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: Text(title),
-            content: SingleChildScrollView(child: SelectableText(text)),
-            actions: [
-              TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonCancel)),
-              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(l.commonConfirm)),
-            ],
-          ),
-        ) ??
-        false;
+    final label = readOnly ? l.commonDone : l.commonConfirm;
+    Widget dialog(BuildContext ctx) => AlertDialog(
+      title: Text(title),
+      content: SingleChildScrollView(child: SelectableText(text)),
+      actions: [
+        if (!readOnly) TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonCancel)),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(label)),
+      ],
+    );
+    return await showDialog<bool>(context: context, builder: dialog) ?? false;
   }
+
+  void startWork() => setState(() {
+    busy = true;
+    error = null;
+  });
+
+  RowData pluginRef(RowData row) => {
+    'plugin': row['id'],
+    'localMarket': row['localMarket'] == true,
+    'remotePluginId': ?row['remotePluginId'],
+  };
 
   Future<void> change(String action, RowData args, String title, String body) async {
     if (!current || busy) return;
@@ -339,20 +345,16 @@ class _CenterState extends ConsumerState<_Center> {
     final write = ['compose', 'importSkill', 'install', 'addSource', 'refreshSource'].contains(action);
     if (!await confirm(title, '${widget.label}\n$body${write ? '\n\n$warning' : ''}') || !current || busy) return;
     final chat = ref.read(agentChatProvider);
-    setState(() {
-      busy = true;
-      error = null;
-    });
+    bool sameSession() =>
+        current &&
+        ref.read(agentNewChatCwdProvider) == cwd &&
+        ref.read(agentChatProvider).session?.key == chat.session?.key;
+    startWork();
     try {
       final result = await call(action, args);
       if (!mounted || !current) return;
       final installed = action == 'install' || action == 'importSkill';
-      final same =
-          chat.backendId == 'codex' &&
-          chat.session != null &&
-          chat.cwd == cwd &&
-          ref.read(agentNewChatCwdProvider) == cwd &&
-          chat.session?.key == ref.read(agentChatProvider).session?.key;
+      final same = chat.backendId == 'codex' && chat.session != null && chat.cwd == cwd && sameSession();
       final auth = result['appsNeedingAuth'] as List? ?? [];
       final text = action == 'compose'
           ? '${result['plugin']} · ${l.pluginsMarketTitle} → ${l.commonInstall}'
@@ -371,11 +373,7 @@ class _CenterState extends ConsumerState<_Center> {
               ? SnackBarAction(
                   label: l.commonNewChat,
                   onPressed: () {
-                    if (!current ||
-                        ref.read(agentNewChatCwdProvider) != cwd ||
-                        ref.read(agentChatProvider).session?.key != chat.session?.key) {
-                      return;
-                    }
+                    if (!sameSession()) return;
                     unawaited(ref.read(agentChatProvider.notifier).newChat());
                     Navigator.pop(context);
                   },
@@ -431,10 +429,7 @@ class _CenterState extends ConsumerState<_Center> {
     if (repo == null || repo.isEmpty || !current) return;
     RowData? files;
     String origin = '';
-    setState(() {
-      busy = true;
-      error = null;
-    });
+    startWork();
     try {
       final catalog = await call('githubSkills', {'repo': repo});
       if (!mounted || !current) return;
@@ -471,28 +466,21 @@ class _CenterState extends ConsumerState<_Center> {
         "${p['id']} · ${p['localVersion'] ?? '?'} → ${p['version'] ?? (zh ? '来源当前版本' : 'current source')}",
     ];
     if (busy || !await confirm(l.commonUpdate, "${widget.label}\n$warning\n${targets.join('\n')}") || !current) return;
+    final skills = <String, Set<String>>{};
+    for (final skill in codexRows(data, 2, '')) {
+      if (skill['pluginId'] case final String id) (skills[id] ??= {}).add("skills · ${skill['name']}");
+    }
     final report = <String>[];
-    setState(() {
-      busy = true;
-      error = null;
-    });
+    startWork();
     try {
       for (final (index, p) in items.indexed) {
         if (!current) return;
         setState(() => progress = "${index + 1}/${items.length} · ${p['name']}");
-        final args = {
-          'plugin': p['id'],
-          'localMarket': p['localMarket'] == true,
-          'remotePluginId': ?p['remotePluginId'],
-        };
+        final args = pluginRef(p);
         try {
           final detail = (await call('details', args))['plugin'] as Map;
           final components = codexComponents(detail);
-          final existing = codexRows(
-            data,
-            2,
-            '',
-          ).where((s) => s['pluginId'] == p['id']).map((s) => "skills · ${s['name']}").toSet();
+          final existing = skills[p['id']] ?? const <String>{};
           final review = components.where((v) => !existing.contains(v)).join('\n');
           if (!current) return;
           if (review.isNotEmpty || components.isEmpty) {
@@ -526,151 +514,73 @@ class _CenterState extends ConsumerState<_Center> {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(report.single, maxLines: 3), behavior: SnackBarBehavior.floating));
     } else {
-      await showDialog<void>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(l.commonUpdate),
-          content: SingleChildScrollView(child: Text(report.join('\n'))),
-          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonDone))],
-        ),
-      );
+      await confirm(l.commonUpdate, report.join('\n'), readOnly: true);
     }
   }
 
-  Future<void> searchOnline({required String name}) async {
-    final target = data['target'];
-    if (!current || busy || onlineSearching || target == null) return;
-    final started = generation;
+  Future<void> browseOfficial({String? query, RowData? entry}) async {
+    final target = data['target'], started = generation;
+    final online = query != null;
+    if (!current || busy || browsing || (online && target == null)) return;
     final chinese = zh;
-    final changed = chinese ? '主机或项目已更改，请重新打开搜索' : 'Host or project changed. Reopen search.';
-    bool valid() => current && generation == started && target == data['target'];
-    setState(() => onlineSearching = true);
-    RowData? selected;
-    try {
-      selected = await showDialog<RowData>(
-        context: context,
-        builder: (_) => CodexOnlineSearch(
-          initial: name.trim(),
-          fetch: (term, cursor) async {
-            if (!valid()) throw StateError(changed);
-            final page = await call('searchMarket', {'query': term, 'cursor': ?cursor});
-            if (!valid() || (page['target'] != null && page['target'] != target)) throw StateError(changed);
-            return page;
-          },
-          describe: (e) {
-            if (!valid() || e is StateError) return changed;
-            if (isTimeout(e)) return chinese ? '在线搜索超时，请检查网络后重试' : 'Search timed out. Check your connection and retry.';
-            return reason(e);
-          },
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => onlineSearching = false);
-    }
-    if (selected != null && valid()) await detail(selected, false);
-  }
-
-  Future<void> browseOfficial([RowData? entry]) async {
-    if (!current || busy) return;
-    final l = context.l10n;
-    final note = zh
+    final note = chinese
         ? '公开目录仅供浏览。登录 Codex 并刷新市场后，可安装当前账号获准使用的插件。'
         : 'Public preview only. Sign in to Codex and refresh the marketplace to install eligible plugins.';
-    setState(() {
-      busy = true;
-      error = null;
-    });
-    try {
-      final RowData listing = entry != null
-          ? {'revision': codexPublicRevision, 'plugins': []}
-          : await call('officialCatalog')
-                .timeout(const Duration(seconds: 6))
-                .catchError(
-                  (Object _) => <String, dynamic>{
-                    'revision': codexPublicRevision,
-                    'plugins': [
-                      for (final e in codexPublicIndex.entries) {'name': e.key, 'category': e.value},
-                    ],
-                  },
-                );
-      if (!mounted || !current) return;
-      final plugins = (listing['plugins'] as List).whereType<RowData>().toList();
-      var filter = '';
-      final selected =
-          entry ??
-          await showDialog<RowData>(
-            context: context,
-            builder: (ctx) => Dialog(
-              child: SizedBox(
-                width: 600,
-                height: 620,
-                child: StatefulBuilder(
-                  builder: (ctx, redraw) {
-                    final shown = plugins
-                        .where((p) => "${p['name']} ${p['category']}".toLowerCase().contains(filter))
-                        .toList();
-                    return Column(
-                      children: [
-                        ListTile(
-                          title: const Text('Codex official · GitHub'),
-                          subtitle: Text(note),
-                          trailing: CloseButton(onPressed: () => Navigator.pop(ctx)),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: TextField(
-                            decoration: InputDecoration(
-                              prefixIcon: const Icon(Icons.search),
-                              hintText: l.activityVerbSearch,
-                            ),
-                            onChanged: (v) => redraw(() => filter = v.trim().toLowerCase()),
-                          ),
-                        ),
-                        Expanded(
-                          child: ListView.builder(
-                            itemCount: shown.length,
-                            itemBuilder: (ctx, i) => ListTile(
-                              title: Text(shown[i]['name']),
-                              subtitle: Text(shown[i]['category'] ?? ''),
-                              trailing: const Icon(Icons.chevron_right),
-                              onTap: () => Navigator.pop(ctx, shown[i]),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ),
-            ),
-          );
-      if (selected == null || !current) return;
-      final meta = await call('officialCatalog', {'name': selected['name'], 'revision': listing['revision']})
-          .timeout(const Duration(seconds: 6))
-          .catchError((Object _) => <String, dynamic>{'description': zh ? '当前显示离线索引。' : 'Offline index.'});
-      if (!mounted || !current) return;
-      await showDialog<void>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(meta['displayName'] ?? selected['name']),
-          content: SingleChildScrollView(
-            child: SelectableText(
-              [
-                meta['description'],
-                meta['developer'],
-                meta['version'],
-                selected['category'],
-                "github.com/openai/plugins · ${listing['revision']}",
-                note,
-              ].whereType<String>().join('\n\n'),
-            ),
-          ),
-          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: Text(l.commonDone))],
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => busy = false);
+    bool valid() => current && started == generation && (target == null || target == data['target']);
+    Future<RowData> fetch(String term, String? cursor) async {
+      if (!valid()) throw StateError('Host changed');
+      final page = await call('searchMarket', {'query': term, 'cursor': ?cursor});
+      if (!valid() || (page['target'] != null && page['target'] != target)) throw StateError('Host changed');
+      return page;
     }
+
+    String describe(Object e) {
+      if (!valid() || e is StateError) return chinese ? '主机或项目已更改，请重新打开搜索' : 'Host or project changed. Reopen search.';
+      if (isTimeout(e)) return chinese ? '在线搜索超时，请检查网络后重试' : 'Search timed out. Check your connection and retry.';
+      return reason(e);
+    }
+
+    Future<RowData> catalog(RowData args, RowData fallback) =>
+        call('officialCatalog', args).timeout(const Duration(seconds: 6)).catchError((Object _) => fallback);
+    browsing = true;
+    if (!online) startWork();
+    RowData? selected = entry;
+    try {
+      var revision = codexPublicRevision;
+      if (selected == null) {
+        List<RowData>? preview;
+        if (!online) {
+          final page = await catalog({}, {});
+          revision = page['revision'] ?? revision;
+          preview = (page['plugins'] as List?)?.whereType<RowData>().toList() ?? _previews;
+        }
+        if (!mounted || !valid()) return;
+        selected = await pickCodexPlugin(
+          context,
+          initial: query ?? '',
+          preview: preview,
+          note: online ? null : note,
+          fetch: online ? fetch : null,
+          describe: describe,
+        );
+      }
+      if (selected == null || !valid()) return;
+      if (!online) {
+        final name = selected['name'];
+        final meta = await catalog(
+          {'name': name, 'revision': revision},
+          {'description': zh ? '当前显示离线索引。' : 'Offline index.'},
+        );
+        if (!valid()) return;
+        final source = 'github.com/openai/plugins · $revision';
+        final text = [meta['description'], meta['developer'], meta['version'], selected['category'], source, note];
+        await confirm(meta['displayName'] ?? name, text.whereType<String>().join('\n\n'), readOnly: true);
+      }
+    } finally {
+      browsing = false;
+      if (!online && mounted) setState(() => busy = false);
+    }
+    if (online && valid()) await detail(selected, false);
   }
 
   Future<void> add(String kind) async {
@@ -764,13 +674,8 @@ class _CenterState extends ConsumerState<_Center> {
           'SKILL.md': text.replaceFirst(RegExp(r'^name:.*$', multiLine: true), 'name: $copy'),
         }, origin: name);
       }
-      final d =
-          (await call('details', {
-                'plugin': row['id'],
-                'localMarket': row['localMarket'] == true,
-                'remotePluginId': ?row['remotePluginId'],
-              }))['plugin']
-              as Map;
+      final args = pluginRef(row);
+      final d = (await call('details', args))['plugin'] as Map;
       if (!mounted || !current) return;
       final components = codexComponents(d);
       final desc = [
@@ -792,15 +697,10 @@ class _CenterState extends ConsumerState<_Center> {
       final title = installed ? l.hubPluginUninstall : l.commonInstall;
       if (authoritative['installPolicy'] == 'NOT_AVAILABLE' ||
           (!installed && authoritative['availability'] != 'AVAILABLE')) {
-        await confirm(name, desc);
+        await confirm(name, desc, readOnly: true);
         return;
       }
-      await change(
-        installed ? 'uninstall' : 'install',
-        {'plugin': row['id'], 'localMarket': row['localMarket'] == true, 'remotePluginId': ?row['remotePluginId']},
-        '$title · $name',
-        desc,
-      );
+      await change(installed ? 'uninstall' : 'install', args, '$title · $name', desc);
     } catch (e) {
       if (current) setState(() => error = reason(e));
     }
@@ -834,14 +734,14 @@ class _CenterState extends ConsumerState<_Center> {
       onTap: busy || snapshot
           ? null
           : preview
-          ? () => browseOfficial({...row, 'category': row['interface']['category']})
+          ? () => browseOfficial(entry: row)
           : () => detail(row, skill),
       trailing: preview
           ? (data['accountType'] == 'chatgpt'
                 ? IconButton(
                     tooltip: zh ? '查询在线插件' : 'Find online',
                     icon: const Icon(Icons.manage_search),
-                    onPressed: busy || onlineSearching ? null : () => searchOnline(name: name),
+                    onPressed: busy ? null : () => browseOfficial(query: name),
                   )
                 : const Icon(Icons.info_outline))
           : snapshot
@@ -936,11 +836,11 @@ class _CenterState extends ConsumerState<_Center> {
                 title: Text(zh ? '官方在线市场' : 'Online marketplace'),
                 subtitle: caption == null ? null : Text(caption),
                 trailing: TextButton(
-                  onPressed: busy || onlineSearching || data['target'] == null
+                  onPressed: busy || data['target'] == null
                       ? null
                       : status == 'login-required'
                       ? () => add('settings')
-                      : () => searchOnline(name: input.text),
+                      : () => browseOfficial(query: input.text),
                   child: Text(status == 'login-required' ? l.commonSettings : (zh ? '在线搜索' : 'Search')),
                 ),
               );

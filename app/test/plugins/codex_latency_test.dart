@@ -120,8 +120,13 @@ void main() {
     addTearDown(client.close);
     final slow = Completer<void>();
     final calls = <String>[];
+    final offline = <String?>[];
     carrier.handlers[agentBackendsCallEndpoint] = (args) async {
       final req = args['request'] as Map;
+      if (req['action'] == 'officialCatalog') {
+        offline.add(req['name'] as String?);
+        throw DshRemoteException('agent-backends/codex-timeout', 'offline');
+      }
       final section = req['section'] as String;
       calls.add(section);
       if (section == 'market') await slow.future;
@@ -165,6 +170,22 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('market'), findsOneWidget);
     expect(find.text('localMarket'), findsOneWidget);
+    await tester.tap(find.byType(Tab).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Codex official'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.enterText(find.byType(TextFormField), 'LiNeAr');
+    await tester.pump();
+    expect(find.text('gmail'), findsNothing);
+    await tester.tap(find.text('linear'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(offline, [null, 'linear']);
+    expect(find.textContaining('当前显示离线索引。'), findsOneWidget);
+    expect(find.text('安装'), findsNothing);
+    expect(calls.length, 6);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
