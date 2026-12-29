@@ -279,7 +279,7 @@ OpenAI 官方登录（`openai-siwc`）由 `app/assets/engine/auth/siwc/provider.
 | 分组 | 工作流 | 职责 |
 |---|---|---|
 | **通用 CI 与准入** | `ci.yml`、`pr-gate.yml`、`goldens.yml` | PR 按路径筛选 / `main` 全量验证（含文档卫生门禁，看 `CI OK`）、自动关闭外部 PR、手动渲染 golden |
-| **Codex 市场预览包** | `codex-extensions.yml` | 固定 `io.github.ccch1mneyyy.dsh_app.codexmarket`，沿用按分钟递增的版本号。Fork 需一次性配置 `ANDROID_DEBUG_KEYSTORE_BASE64`（标准 Android debug.keystore 的 Base64），后续保留同一密钥。出包前核对证书和包名。 |
+| **Codex 市场预览包** | `codex-extensions.yml` | 固定 `io.github.ccch1mneyyy.dsh_app.codexmarket`，沿用按分钟递增的版本号。Fork 需一次性配置 `ANDROID_DEBUG_KEYSTORE_BASE64`（标准 Android debug.keystore 的 Base64），后续保留同一密钥。编译完成后用 apksigner 显式签名，上传前比对证书 SHA-256 并核对包名。 |
 | **Android 运行时与发布** | `runtime.yml`、`tawcroot-compat.yml`、`release-apk.yml`、`phone-delay-benchmark.yml` | rootfs 运行时构建、tawcroot 兼容检查、手动发版 APK、手机操控延迟基准 |
 | **iOS 验证** | `ios-compile.yml`、`ios-guest.yml`、`ios-ui-tour.yml` | 模拟器/未签名 IPA 与嵌入式引擎回归、iSH guest 策略与构建、iOS UI 巡检 |
 | **HarmonyOS 构建** | `ohos-compile.yml`、`ohos-hap.yml`、`ohos-release-dispatch.yml` | macOS 编译 Dart AOT 产物（监听 `main`/`ohos/**` 等）、公开未签名 HAP 组装、发版派发 |
